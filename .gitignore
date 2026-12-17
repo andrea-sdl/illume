@@ -1,0 +1,6 @@
+.build/
+.swiftpm/
+.DS_Store
+*.mov
+*.m4a
+*.mp4

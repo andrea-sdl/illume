@@ -1,0 +1,15 @@
+{
+  "mode": "copy",
+  "clips": [
+    {
+      "file": "input.mov",
+      "start": 0,
+      "end": 5
+    },
+    {
+      "file": "input.mov",
+      "start": 7,
+      "end": 12
+    }
+  ]
+}

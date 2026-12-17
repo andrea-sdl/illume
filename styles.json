@@ -1,0 +1,33 @@
+{
+  "shade": {
+    "kind": "gradient",
+    "height": 0.46,
+    "opacity": 0.84
+  },
+  "title": {
+    "kind": "text",
+    "x": 0.06,
+    "y": 0.14,
+    "width": 0.88,
+    "height": 0.12,
+    "size": 0.073,
+    "font": "HelveticaNeue-Bold"
+  },
+  "caption": {
+    "kind": "text",
+    "x": 0.06,
+    "y": 0.08,
+    "width": 0.88,
+    "height": 0.05,
+    "size": 0.035,
+    "font": "HelveticaNeue",
+    "color": "E7E7E7"
+  },
+  "logo": {
+    "kind": "image",
+    "x": 0.82,
+    "y": 0.82,
+    "width": 0.12,
+    "height": 0.12
+  }
+}

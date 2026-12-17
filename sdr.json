@@ -1,0 +1,39 @@
+{
+  "mode": "sdr",
+  "clips": [
+    {
+      "file": "input.mov",
+      "start": 0,
+      "end": 5
+    },
+    {
+      "file": "input.mov",
+      "start": 7,
+      "end": 12
+    }
+  ],
+  "styles": "styles.json",
+  "layers": [
+    {
+      "style": "shade"
+    },
+    {
+      "style": "title",
+      "text": "Tokyo",
+      "start": 0,
+      "end": 5,
+      "fade": 0.35
+    },
+    {
+      "style": "caption",
+      "text": "Gennaio",
+      "end": 5
+    },
+    {
+      "style": "title",
+      "text": "Golden Gai",
+      "start": 5,
+      "fade": 0.35
+    }
+  ]
+}
