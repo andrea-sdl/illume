@@ -25,7 +25,7 @@ def verify(source, folder, mode):
                   {"file": "input.mov", "start": 10, "end": 15}]
     }))
     result = folder / f"{mode}.mov"
-    subprocess.run([".build/release/lume", recipe, result], check=True)
+    subprocess.run([".build/release/illume", recipe, result], check=True)
     metadata = subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
         "stream=nb_frames,pix_fmt,color_transfer", "-of", "json", result
@@ -65,7 +65,7 @@ def verify_sdr(folder, layout, width, height):
     recipe = folder / f"{layout}.json"
     recipe.write_text(json.dumps(project))
     result = folder / f"{layout}.mov"
-    subprocess.run([".build/release/lume", recipe, result], check=True)
+    subprocess.run([".build/release/illume", recipe, result], check=True)
     metadata = subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
         "stream=width,height,color_primaries,color_transfer,color_space,nb_frames",

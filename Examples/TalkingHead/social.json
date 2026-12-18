@@ -1,0 +1,88 @@
+{
+  "mode": "sdr",
+  "layout": "landscape",
+  "fps": 30,
+  "clips": [
+    {
+      "file": "input.mov",
+      "end": 5
+    }
+  ],
+  "styles": "social-looks.json",
+  "layers": [
+    {
+      "style": "shade",
+      "end": 4.2,
+      "fadeOut": 1.4
+    },
+    {
+      "style": "title",
+      "text": "First",
+      "end": 3.5,
+      "fadeOut": 0.9,
+      "keyframes": [
+        {
+          "time": 2.6,
+          "y": 0
+        },
+        {
+          "time": 3.5,
+          "y": 0.018
+        }
+      ]
+    },
+    {
+      "style": "second",
+      "text": "steps",
+      "end": 3.5,
+      "fadeOut": 0.9,
+      "keyframes": [
+        {
+          "time": 2.6,
+          "y": 0
+        },
+        {
+          "time": 3.5,
+          "y": 0.018
+        }
+      ]
+    },
+    {
+      "style": "rule",
+      "file": "rule.png",
+      "end": 3.5,
+      "fadeOut": 0.9,
+      "keyframes": [
+        {
+          "time": 2.6,
+          "y": 0
+        },
+        {
+          "time": 3.5,
+          "y": 0.018
+        }
+      ]
+    },
+    {
+      "style": "caption",
+      "text": "One small step.",
+      "highlight": 0,
+      "start": 0.0,
+      "end": 0.6
+    },
+    {
+      "style": "caption",
+      "text": "One small step.",
+      "highlight": 1,
+      "start": 0.6,
+      "end": 1.2
+    },
+    {
+      "style": "caption",
+      "text": "One small step.",
+      "highlight": 2,
+      "start": 1.2,
+      "end": 1.7999999999999998
+    }
+  ]
+}

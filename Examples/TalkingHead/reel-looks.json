@@ -1,0 +1,36 @@
+{
+  "shade": {
+    "kind": "gradient",
+    "height": 0.54,
+    "opacity": 0.84
+  },
+  "title": {
+    "kind": "text",
+    "font": "system-serif",
+    "size": 0.052,
+    "centered": true,
+    "x": 0.04,
+    "width": 0.92,
+    "y": 0.32
+  },
+  "caption": {
+    "kind": "text",
+    "font": "system-semibold",
+    "outline": true,
+    "centered": true,
+    "x": 0.12,
+    "width": 0.76,
+    "y": 0.2,
+    "size": 0.031
+  },
+  "upper": {
+    "kind": "text",
+    "font": "system-semibold",
+    "outline": true,
+    "centered": true,
+    "x": 0.12,
+    "width": 0.76,
+    "y": 0.242,
+    "size": 0.031
+  }
+}

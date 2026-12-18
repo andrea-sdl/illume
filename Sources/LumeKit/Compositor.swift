@@ -21,7 +21,14 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol {
 
 // Keep the decoded transfer curve through compositing. The default CI filter
 // compositor can clip HLG highlights even when the file carries correct tags.
-final class Compositor: NSObject, AVVideoCompositing {
+// PQ LUTs need the original signal. Let AVFoundation continue normalizing
+// mixed SDR sources in the standard compositor.
+final class SignalCompositor: Compositor {
+    override var canConformColorOfSourceFrames: Bool { true }
+}
+
+class Compositor: NSObject, AVVideoCompositing {
+    var canConformColorOfSourceFrames: Bool { false }
     let supportsHDRSourceFrames = true
     let supportsWideColorSourceFrames = true
     let requiredPixelBufferAttributesForRenderContext: [String: any Sendable] = [

@@ -8,7 +8,12 @@ import time
 import uuid
 
 binary = Path(sys.argv[1]).resolve()
-server = subprocess.Popen([binary, "mcp"], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+sandbox = tempfile.TemporaryDirectory()
+allowed = Path(sandbox.name).resolve()
+command = [binary, "mcp", "--root", allowed]
+if len(sys.argv) > 2:
+    command.extend(["--root", Path(sys.argv[2]).resolve().parent])
+server = subprocess.Popen(command, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
 
 def send(message):
@@ -31,7 +36,7 @@ def tool(name, fail=False, **arguments):
 
 
 def integration(movie):
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory(dir=allowed) as folder:
         root = Path(folder)
         source = root / "input.mov"
         source.symlink_to(movie)
@@ -42,6 +47,10 @@ def integration(movie):
         tool("render", recipe=str(recipe), output=str(output))
         assert output.stat().st_size > 0
         tool("render", fail=True, recipe=str(recipe), output=str(output))
+        centered = root / "centered.wav"
+        tool("voices", movie=str(source), output=str(centered))
+        assert centered.stat().st_size > 44
+        tool("voices", fail=True, movie=str(source), output=str(centered))
         plan = root / "plan.json"
         tool("pauses", movie=str(source), output=str(plan))
         assert "clips" in json.loads(plan.read_text())
@@ -73,15 +82,25 @@ try:
     send({"method": "notifications/initialized"})
     assert rpc("ping")["result"] == {}
     assert {t["name"] for t in rpc("tools/list")["result"]["tools"]} == {
-        "review", "play", "pause", "status", "seek", "notes", "pauses", "render"}
+        "review", "play", "pause", "status", "seek", "notes", "pauses", "render", "voices"}
     assert rpc("tools/call", name="invalid")["error"]["code"] == -32602
     tool("seek", fail=True, seconds=True)
     tool("seek", fail=True, seconds=-1)
     tool("review", fail=True, movie="relative.mov")
     tool("play", fail=True, extra=True)
+    with tempfile.TemporaryDirectory() as excluded:
+        private = Path(excluded) / "private.mov"
+        private.touch()
+        linked = allowed / "movie.mov"
+        linked.symlink_to(private)
+        assert "Outside" in tool("notes", fail=True, movie=str(linked))
+        recipe = allowed / "job.json"
+        recipe.write_text(json.dumps({"mode": "sdr", "clips": [{"file": "movie.mov"}]}))
+        assert "Outside" in tool("render", fail=True, recipe=str(recipe), output=str(allowed / "output.mov"))
     print("MCP protocol and validation passed")
     if len(sys.argv) > 2:
         integration(Path(sys.argv[2]).resolve())
 finally:
     server.stdin.close()
     assert server.wait(timeout=5) == 0
+    sandbox.cleanup()

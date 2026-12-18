@@ -254,7 +254,7 @@ struct ReviewWindow: View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
                 Image(systemName: "film").foregroundStyle(.orange)
-                Text("Lume Review").font(.headline)
+                Text("Illume Review").font(.headline)
                 Divider().frame(height: 18)
                 Menu(session.movie?.lastPathComponent ?? "Choose a movie") {
                     ForEach(session.files, id: \.self) { url in
@@ -349,7 +349,7 @@ struct ReviewWindow: View {
 
 struct ReviewApp: App {
     var body: some Scene {
-        Window("Lume Review", id: "review") {
+        Window("Illume Review", id: "review") {
             ReviewWindow().onAppear { NSApp.activate(ignoringOtherApps: true) }
                 .onDisappear { NSApp.terminate(nil) }
         }

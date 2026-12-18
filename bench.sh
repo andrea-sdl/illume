@@ -13,7 +13,7 @@ sysctl -n hw.model
 sw_vers -productVersion
 shasum -a 256 "$recipe"
 for i in 0 1 2 3 4 5; do
-  rate=$(/usr/bin/time -lp .build/release/lume "$recipe" "$tmp/$i.$ext")
+  rate=$(/usr/bin/time -lp .build/release/illume "$recipe" "$tmp/$i.$ext")
   echo "run $i = ${rate}x"
   if (( i > 0 )); then echo "$rate" >> "$tmp/rates"; fi
   rm "$tmp/$i.$ext"

@@ -1,4 +1,4 @@
-"""Measure the two decoded tones from the real Lume CLI. FFmpeg is test-only."""
+"""Measure the two decoded tones from the real Illume CLI. FFmpeg is test-only."""
 from array import array
 import json
 from math import cos, sin, hypot, pi

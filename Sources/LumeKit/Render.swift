@@ -108,6 +108,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
     guard let gpu = MTLCreateSystemDefaultDevice() else { throw Failure("Metal unavailable") }
     let sdr = spec.mode == .sdr
     var spaceName = CGColorSpace.itur_709
+    if spec.mode == .sdr2020 { spaceName = CGColorSpace.itur_2020 }
     if spec.mode == .hlg { spaceName = CGColorSpace.itur_2100_HLG }
     if spec.mode == .pq { spaceName = CGColorSpace.itur_2100_PQ }
     guard let space = CGColorSpace(name: spaceName),
@@ -116,6 +117,10 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
     let mapper = try toneMap ? ToneMapper(size: track.naturalSize) : nil
     let centers: [Double] = try spec.focus.map { try load(root.appendingPathComponent($0)) } ?? [0.5]
     let focus = try FocusPath(centers)
+    let shots = try await spec.followSpeakers == true ? speakerPath(asset) : spec.shots
+    if let last = shots?.last {
+        try require(last.time < asset.duration.seconds, "Shot outside timeline")
+    }
     let stabilization: Stabilization? = try spec.stabilization.map { try load(root.appendingPathComponent($0)) }
     let display = CGRect(origin: .zero, size: track.naturalSize).applying(track.preferredTransform)
     try stabilization?.check(size: display.size, duration: asset.duration.seconds)
@@ -140,29 +145,33 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
         prepared.append(overlay)
     }
     let overlays = prepared
-    let cube = try spec.lut.map { try Cube(String(contentsOf:root.appendingPathComponent($0),encoding:.utf8)) }
+    let cube = try (spec.lut ?? spec.pqLUT).map { try Cube(String(contentsOf:root.appendingPathComponent($0),encoding:.utf8)) }
     // AVFoundation measures y from the top, Core Image from the bottom.
     let flip = CGAffineTransform(scaleX: 1, y: -1)
     let transform = flip.concatenating(track.preferredTransform).concatenating(flip)
     let bounds = CGRect(origin: .zero, size: canvas)
     let video = AVMutableVideoComposition(propertiesOf: asset)
     video.customVideoCompositorClass = Compositor.self
+    if spec.mode == .sdr2020 || spec.convertSDR == true {
+        video.customVideoCompositorClass = SignalCompositor.self
+    }
     video.instructions = [FrameInstruction(track: track, duration: asset.duration, overlays: trackIDs) { source, output, request in
         let time = request.compositionTime.seconds
         var options: [CIImageOption: Any] = [:]
-        if !sdr { options[.colorSpace] = NSNull() }
+        if !sdr && spec.convertSDR != true { options[.colorSpace] = NSNull() }
         let buffer = try mapper?.convert(source) ?? source
         if toneMap { options[.colorSpace] = space }
         var frame = CIImage(cvPixelBuffer: buffer, options: options).transformed(by: transform)
         frame = frame.transformed(by: CGAffineTransform(translationX: -frame.extent.minX, y: -frame.extent.minY))
+        let center = shots?.center(at: time) ?? focus.center(at: time)
         if let stabilization {
-            let adjustment = stabilization.transform(at: time, canvas: canvas, focus: focus.center(at: time))
+            let adjustment = stabilization.transform(at: time, canvas: canvas, focus: center)
             frame = frame.transformed(by: adjustment)
         } else if spec.layout != nil {
-            let scale = max(canvas.width / frame.extent.width, canvas.height / frame.extent.height)
+            let scale = max(canvas.width / frame.extent.width, canvas.height / frame.extent.height) * (spec.cropZoom ?? 1)
             let width = frame.extent.width * scale
-            let left = min(max(0, width * focus.center(at: time) - canvas.width / 2), max(0, width - canvas.width))
-            let bottom = (frame.extent.height * scale - canvas.height) / 2
+            let left = min(max(0, width * center - canvas.width / 2), max(0, width - canvas.width))
+            let bottom = (frame.extent.height * scale - canvas.height) / (spec.cropZoom == nil ? 2 : 1)
             frame = frame.transformed(by: CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: -left, ty: -bottom))
         }
         if let cube {
@@ -195,5 +204,8 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
     video.colorYCbCrMatrix = sdr ? AVVideoYCbCrMatrix_ITU_R_709_2 : AVVideoYCbCrMatrix_ITU_R_2020
     video.colorTransferFunction = sdr ? AVVideoTransferFunction_ITU_R_709_2 :
         (spec.mode == .hlg ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_SMPTE_ST_2084_PQ)
+    if spec.mode == .sdr2020 {
+        video.colorTransferFunction = kCVImageBufferTransferFunction_ITU_R_2020 as String
+    }
     return (video, audio)
 }

@@ -22,6 +22,7 @@ struct VideoLayer {
         let available = try await track.load(.timeRange)
         let range = try layer.videoRange(duration: duration, available: available.duration.seconds)
         let transferFunction = try await transfer(track)
+        try require(mode != .sdr2020, "SDR 2020 supports still overlays only")
         if mode == .hlg || mode == .pq {
             let expected = mode == .hlg ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_SMPTE_ST_2084_PQ
             try require(transferFunction == expected, "HDR overlay must match output transfer")

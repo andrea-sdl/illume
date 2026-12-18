@@ -398,7 +398,7 @@ if arguments.count >= 3 && arguments[arguments.count-2] == "--estimator" {
     arguments.removeLast()
 }
 guard (2...4).contains(arguments.count) else {
-    FileHandle.standardError.write(Data("Usage: stabilize input.mov [focus.json [portrait.json]] [--estimator baseline|motion|flow|hybrid|smooth] > motion.json\n".utf8))
+    FileHandle.standardError.write(Data("Usage: illume-stabilize input.mov [focus.json [portrait.json]] [--estimator baseline|motion|flow|hybrid|smooth] > motion.json\n".utf8))
     exit(2)
 }
 let asset = AVURLAsset(url:URL(fileURLWithPath:arguments[1]))

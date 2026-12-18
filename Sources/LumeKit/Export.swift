@@ -24,14 +24,18 @@ func selectAudio(_ source: AVAsset, preferStereo: Bool) async throws -> AVAssetT
     return selected
 }
 
-public func export(_ path: URL, to output: URL) async throws -> Double {
+public func export(_ path: URL, to output: URL, scope: MediaScope? = nil) async throws -> Double {
+    try scope?.validate(path)
+    try scope?.validate(output, output: true)
     var spec: Recipe = try load(path)
     try spec.check()
     let fm = FileManager.default
     let audioOnly = spec.mode == .audio
-    let ext = audioOnly ? "m4a" : "mov"
+    var ext = audioOnly ? "m4a" : "mov"
+    if spec.mode == .sdr2020 && output.pathExtension.lowercased() == "mp4" { ext = "mp4" }
     try require(output.pathExtension.lowercased() == ext && !fm.fileExists(atPath:output.path), "Expected new .\(ext) file")
     let root = path.deletingLastPathComponent()
+    try scope?.validate(spec, at: root)
     let asset = AVMutableComposition()
     guard let audio = asset.addMutableTrack(withMediaType:.audio,preferredTrackID:kCMPersistentTrackID_Invalid)
     else { throw Failure("No audio track") }
@@ -40,6 +44,7 @@ public func export(_ path: URL, to output: URL) async throws -> Double {
     var cursor = CMTime.zero, canvas = CGSize.zero, hasAudio = false
     var firstTransfer: String?
     for clip in spec.clips {
+        try Task.checkCancellation()
         let source = AVURLAsset(url:root.appendingPathComponent(clip.file),options:[AVURLAssetPreferPreciseDurationAndTimingKey:true])
         let duration = try await source.load(.duration)
         let bounds = try clip.bounds(duration.seconds)
@@ -52,6 +57,12 @@ public func export(_ path: URL, to output: URL) async throws -> Double {
             let size = try await track.load(.naturalSize)
             let rect = CGRect(origin:.zero,size:size).applying(transform).standardized
             let tf = try await transfer(track)
+            if spec.mode == .sdr2020 {
+                guard let format = try await track.load(.formatDescriptions).first,
+                      CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_ColorPrimaries) as? String == AVVideoColorPrimaries_ITU_R_2020,
+                      CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_YCbCrMatrix) as? String == AVVideoYCbCrMatrix_ITU_R_2020
+                else { throw Failure("Expected Rec.2020 primaries and matrix") }
+            }
             if cursor == .zero {
                 canvas = rect.size
                 video.preferredTransform = transform
@@ -63,27 +74,44 @@ public func export(_ path: URL, to output: URL) async throws -> Double {
                     spec.mode = .sdr
                     if tf == AVVideoTransferFunction_ITU_R_2100_HLG { spec.mode = .hlg }
                     if tf == AVVideoTransferFunction_SMPTE_ST_2084_PQ { spec.mode = .pq }
-                    FileHandle.standardError.write(Data("lume: Re-encoding HEVC join for frame-accurate cuts.\n".utf8))
+                    FileHandle.standardError.write(Data("illume: Re-encoding HEVC join for frame-accurate cuts.\n".utf8))
                 }
             }
             try require(canvas == rect.size && video.preferredTransform == transform && tf == firstTransfer,"Normalize geometry, rotation and transfer before joining")
             switch spec.mode {
-            case .pq: try require(tf == AVVideoTransferFunction_SMPTE_ST_2084_PQ,"Expected PQ")
+            case .sdr2020:
+                if spec.pqLUT != nil {
+                    try require(tf == AVVideoTransferFunction_SMPTE_ST_2084_PQ, "PQ LUT requires PQ input")
+                } else {
+                    try require(tf == kCVImageBufferTransferFunction_ITU_R_2020 as String || tf == AVVideoTransferFunction_ITU_R_709_2, "Expected SDR Rec.2020")
+                }
+            case .pq:
+                if spec.convertSDR == true {
+                    try require(tf == AVVideoTransferFunction_ITU_R_709_2, "Expected SDR intro")
+                } else {
+                    try require(tf == AVVideoTransferFunction_SMPTE_ST_2084_PQ, "Expected PQ")
+                }
             case .hlg: try require(tf == AVVideoTransferFunction_ITU_R_2100_HLG,"Expected HLG")
             default: break
             }
             try video.insertTimeRange(range,of:track,at:cursor)
         }
-        let selected = try await selectAudio(source, preferStereo: spec.layout != nil || spec.audio != nil)
+        let sound = clip.soundtrack.map { AVURLAsset(url: root.appendingPathComponent($0)) } ?? source
+        let selected = try await selectAudio(sound, preferStereo: spec.layout != nil || spec.audio != nil)
         if let track = selected {
             let available = try await track.load(.timeRange)
             let overlap = CMTimeRangeGetIntersection(range,otherRange:available)
+            if clip.soundtrack != nil {
+                try require(overlap.isValid && overlap.duration.seconds >= range.duration.seconds - 0.02,
+                            "Replacement audio does not cover cut")
+            }
             if overlap.isValid && !overlap.isEmpty {
                 try audio.insertTimeRange(overlap,of:track,at:cursor + (overlap.start-start))
                 hasAudio = true
             } else if audioOnly { throw Failure("No audio in cut") }
-        } else if audioOnly { throw Failure("Missing audio: \(clip.file)") }
+        } else if audioOnly || clip.soundtrack != nil { throw Failure("Missing audio: \(clip.file)") }
         cursor = cursor + range.duration
+        if scope != nil { try require(cursor.seconds <= 14400, "MCP timeline exceeds four hours") }
     }
     if !hasAudio { asset.removeTrack(audio) }
     canvas = spec.outputSize(canvas)
@@ -92,31 +120,45 @@ public func export(_ path: URL, to output: URL) async throws -> Double {
     case .copy: preset = AVAssetExportPresetPassthrough
     case .audio: preset = AVAssetExportPresetAppleM4A
     case .sdr: preset = AVAssetExportPresetHighestQuality
-    case .pq, .hlg: preset = AVAssetExportPresetHEVCHighestQuality
+    case .pq, .hlg, .sdr2020: preset = AVAssetExportPresetHEVCHighestQuality
     }
     var composition: AVVideoComposition?
     var overlays = [MixInput]()
     if !audioOnly && spec.mode != .copy {
         (composition, overlays) = try await render(asset, spec, root, canvas, toneMap: spec.mode == .sdr && isHDR(firstTransfer))
     }
-    guard let session = AVAssetExportSession(asset:asset,presetName:preset) else { throw Failure("Unsupported preset") }
-    session.videoComposition = composition
-    session.audioMix = try makeAudioMix(asset, main: hasAudio ? audio : nil, settings: spec.audio,
-                                        overlays: overlays, duration: cursor.seconds)
+    let mix = try makeAudioMix(asset, main: hasAudio ? audio : nil, settings: spec.audio,
+                               overlays: overlays, duration: cursor.seconds)
     let tmp = output.deletingLastPathComponent().appendingPathComponent(UUID().uuidString+"."+ext)
     defer { try? fm.removeItem(at:tmp) }
-    session.outputURL = tmp
-    session.outputFileType = audioOnly ? .m4a : .mov
-    await session.export()
-    if let error = session.error { throw error }
-    try require(session.status == .completed,"Export interrupted")
+    if let composition, spec.convertSDR == true || spec.mode == .sdr2020 {
+        try await writeMain10(asset, composition: composition, mix: mix, pq: spec.mode == .pq, to: tmp)
+        if spec.mode == .sdr2020 { try Rec2020.finish(tmp) }
+    } else {
+        guard let session = AVAssetExportSession(asset:asset,presetName:preset) else { throw Failure("Unsupported preset") }
+        session.videoComposition = composition
+        session.audioMix = mix
+        session.outputURL = tmp
+        session.outputFileType = audioOnly ? .m4a : .mov
+        await withTaskCancellationHandler {
+            await session.export()
+        } onCancel: {
+            session.cancelExport()
+        }
+        if let error = session.error { throw error }
+        try require(session.status == .completed,"Export interrupted")
+    }
     let result = AVURLAsset(url:tmp)
     let seconds = try await result.load(.duration).seconds
     try require(abs(seconds-cursor.seconds) < 0.12 && seconds > 0,"Unexpected output duration")
     if !audioOnly {
         guard let t = try await result.loadTracks(withMediaType:.video).first else { throw Failure("Missing output video") }
         let tf = try await transfer(t)
-        if isHDR(firstTransfer) && spec.mode != .sdr { try require(tf == firstTransfer,"HDR transfer lost") }
+        if isHDR(firstTransfer) && spec.mode != .sdr && spec.mode != .sdr2020 { try require(tf == firstTransfer,"HDR transfer lost") }
+        if spec.mode == .sdr2020 {
+            try require(!isHDR(tf), "Unexpected HDR transfer")
+        }
+        if spec.convertSDR == true { try require(tf == AVVideoTransferFunction_SMPTE_ST_2084_PQ, "Missing PQ transfer") }
         if spec.mode == .sdr { try require(!isHDR(tf),"Unexpected HDR") }
         let size = try await t.load(.naturalSize)
         let matrix = try await t.load(.preferredTransform)
@@ -126,6 +168,7 @@ public func export(_ path: URL, to output: URL) async throws -> Double {
         let tracks = try await result.loadTracks(withMediaType:.audio)
         try require(!tracks.isEmpty,"Lost audio")
     }
+    try Task.checkCancellation()
     try fm.moveItem(at:tmp,to:output)
     return seconds
 }

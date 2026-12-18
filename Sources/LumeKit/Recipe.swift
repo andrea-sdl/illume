@@ -10,10 +10,11 @@ func require(_ ok: Bool, _ why: String) throws {
 func load<T: Decodable>(_ url: URL) throws -> T {
     try JSONDecoder().decode(T.self, from: Data(contentsOf: url))
 }
-enum Mode: String, Decodable { case copy, audio, sdr, hlg, pq }
+enum Mode: String, Decodable { case copy, audio, sdr, sdr2020, hlg, pq }
 struct Clip: Codable {
     let file: String
     let start, end: Double?
+    var soundtrack: String? = nil
     func bounds(_ seconds: Double) throws -> Range<Double> {
         let a = start ?? 0, b = end ?? seconds
         try require(a >= 0 && b <= seconds && b - a >= 0.0001, "Invalid cut in \(file)")
@@ -62,6 +63,11 @@ struct Recipe: Decodable {
     enum Layout: String, Decodable { case landscape, reel }
     let layout: Layout?
     let focus, stabilization: String?
+    let cropZoom: Double?
+    let shots: [Shot]?
+    let followSpeakers: Bool?
+    let pqLUT: String?
+    let convertSDR: Bool?
 
     func outputSize(_ source: CGSize) -> CGSize {
         switch layout {
@@ -87,6 +93,23 @@ struct Recipe: Decodable {
                         "Stabilization requires one complete source clip")
         }
         try require(focus == nil || layout == .reel, "Focus requires reel layout")
+        if let cropZoom {
+            try require(layout == .reel && stabilization == nil && (1...3).contains(cropZoom), "Invalid reel zoom")
+        }
+        if followSpeakers == true {
+            try require(layout == .reel && shots == nil && focus == nil && stabilization == nil,
+                        "Speaker tracking needs a reel without other tracking")
+        }
+        if let shots {
+            try require(layout == .reel && focus == nil && shots.first?.time == 0, "Start reel shots at zero without focus")
+            var last = -1.0
+            for shot in shots {
+                try require(shot.time > last && (0...1).contains(shot.center), "Invalid shot")
+                last = shot.time
+            }
+        }
+        try require(convertSDR != true || mode == .pq, "SDR conversion requires PQ output")
+        try require(pqLUT == nil || mode == .sdr2020, "PQ LUT requires sdr2020")
         if let fps { try require((1...120).contains(fps), "Invalid fps") }
         if mode != .sdr { try require(lut == nil, "Only linear SDR LUTs supported") }
     }
@@ -121,6 +144,21 @@ struct Cube {
         try require(size > 0 && values.count == 4*size*size*size, "Incomplete LUT")
         n = size
         data = values.withUnsafeBytes { Data($0) }
+    }
+}
+
+struct Shot: Decodable {
+    let time, center: Double
+    let pan: Bool?
+}
+
+extension Array where Element == Shot {
+    func center(at seconds: Double) -> Double? {
+        guard let i = lastIndex(where: { $0.time <= seconds }) else { return nil }
+        let shot = self[i]
+        guard i+1 < count, self[i+1].pan == true else { return shot.center }
+        let next = self[i+1]
+        return shot.center + (next.center-shot.center) * (seconds-shot.time)/(next.time-shot.time)
     }
 }
 

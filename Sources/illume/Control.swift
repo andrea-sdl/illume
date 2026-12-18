@@ -7,6 +7,7 @@ private struct Command: Codable {
     let action: String
     var movie: URL?
     var seconds: Double?
+    var roots: [String]?
 }
 
 private struct State: Codable {
@@ -37,6 +38,12 @@ extension Session {
     }
 
     private func apply(_ command: Command) -> State {
+        if let paths = command.roots, let active = command.movie ?? movie {
+            do {
+                let allowed = try MediaScope(paths: paths)
+                try allowed.validate(active)
+            } catch { return State(error: "Movie outside configured media roots") }
+        }
         if command.action != "status" && point != nil { return State(error: "Finish the open note first") }
         if command.action == "review", command.movie != nil, anchor != nil {
             return State(error: "Finish or clear the marked range first")
@@ -72,14 +79,21 @@ extension Session {
     }
 }
 
-func review(_ args: [String]) async throws -> String {
-    var command = Command(action: args[0])
+func review(_ args: [String], scope: MediaScope? = nil) async throws -> String {
+    var command = Command(action: args[0], roots: scope?.roots.map(\.path))
     switch args[0] {
     case "notes", "review":
         guard args.count <= 3 else { throw Failure("Expected movie and optional seconds") }
         if args.count > 1 {
             let url = URL(fileURLWithPath: args[1]).standardizedFileURL
             guard FileManager.default.isReadableFile(atPath: url.path) else { throw Failure("Unreadable movie") }
+            try scope?.validate(url.appendingPathExtension("notes.json"), sidecar: true)
+            let original = url.lastPathComponent.replacingOccurrences(of: "tight-", with: "swift-")
+            for name in [original,url.lastPathComponent] {
+                let plan = url.deletingLastPathComponent().appendingPathComponent(name)
+                    .deletingPathExtension().appendingPathExtension("pauses.json")
+                try scope?.validate(plan, sidecar: true)
+            }
             if args[0] == "notes" {
                 guard args.count == 2 else { throw Failure("Expected one movie") }
                 let path = url.appendingPathExtension("notes.json")
@@ -120,7 +134,7 @@ func review(_ args: [String]) async throws -> String {
             if remote != nil { break }
         }
     }
-    guard let remote else { throw Failure("No review window. Run lume review first.") }
+    guard let remote else { throw Failure("No review window. Run illume review first.") }
     var reply: Unmanaged<CFData>?
     let data = try JSONEncoder().encode(command)
     let code = CFMessagePortSendRequest(remote, 0, data as CFData, 2, 5, CFRunLoopMode.defaultMode.rawValue, &reply)

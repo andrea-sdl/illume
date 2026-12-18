@@ -1,0 +1,29 @@
+name: macOS
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: swift --version && swift build -c release && swift test -c release
+      - run: python3 verify-mcp.py .build/release/illume
+      - name: Check packaged commands and a synthetic audio export
+        run: |
+          set -eu
+          test -x .build/release/illume-focus
+          test -x .build/release/illume-stabilize
+          .build/release/illume --version
+          python3 verify-cli.py .build/release/illume
+      - name: Check release version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: test "$GITHUB_REF_NAME" = "v$(.build/release/illume --version | cut -d' ' -f2)"

@@ -20,6 +20,7 @@ struct AudioLevels {
         var sums = [Double]()
         var counts = [Int]()
         while let sample = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
             guard let format = sample.formatDescription,
                   let desc = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
                   let data = sample.dataBuffer else { throw Failure("Missing PCM format or samples") }
