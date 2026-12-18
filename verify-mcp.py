@@ -1,4 +1,5 @@
 """Run against the built CLI. Pass a movie to exercise the native player and media tools."""
+import base64
 import json
 from pathlib import Path
 import subprocess
@@ -72,6 +73,53 @@ def integration(movie):
     assert abs(json.loads(tool("status"))["seconds"] - 2) < 0.1
     tool("seek", fail=True, seconds=999999)
     print("Media and playback passed")
+    with tempfile.TemporaryDirectory(dir=allowed) as folder:
+        root = Path(folder)
+        (root / "video.mov").symlink_to(movie)
+        recipe = root / "draft.json"
+        styles = root / "styles.json"
+        styles.write_text(json.dumps({"shade": {"kind": "gradient"}}))
+        job = {"mode": "sdr", "clips": [{"file": "video.mov"}], "styles": styles.name}
+        recipe.write_text(json.dumps(job))
+        def frame(**options):
+            result = rpc("tools/call", name="frame", arguments=dict(recipe=str(recipe), seconds=1, **options))
+            image = result["result"]["content"][0]
+            assert image["type"] == "image" and image["mimeType"] == "image/jpeg", str(image)[:200]
+            return base64.b64decode(image["data"], validate=True)
+        layer = {"style": "shade", "start": 0.5, "end": 2}
+        original = frame()
+        shaded = frame(edit={"layer": layer})
+        assert original.startswith(b"\xff\xd8") and shaded != original
+        assert json.loads(recipe.read_text()) == job
+        tool("frame", fail=True, recipe=str(recipe), seconds=999999)
+        tool("frame", fail=True, recipe=str(recipe), seconds=1, edit={"layer": dict(layer, file="../outside")})
+        state = json.loads(tool("preview", recipe=str(recipe), seconds=1))
+        assert state["revision"] == 1
+        def wait_until(predicate):
+            for _ in range(60):
+                state = json.loads(tool("status"))
+                if predicate(state):
+                    return state
+                time.sleep(0.1)
+            raise AssertionError(state)
+        recipe.write_text("{")
+        wait_until(lambda state: "previewError" in state)
+        job["layers"] = [layer]
+        recipe.write_text(json.dumps(job))
+        state = wait_until(lambda state: state["revision"] == 2)
+        assert abs(state["seconds"] - 1) < 0.1
+        assert frame(edit={"index": 0, "remove": True}) == original
+        tool("play")
+        time.sleep(0.3)
+        layer["enabled"] = False
+        recipe.write_text(json.dumps(job))
+        state = wait_until(lambda state: state["revision"] == 3)
+        assert state["playing"] and state["seconds"] > 1, state
+        tool("pause")
+        assert frame() == original
+        assert sorted(f.name for f in root.iterdir()) == ["draft.json", "styles.json", "video.mov"]
+        tool("review", movie=str(movie), seconds=1)
+    print("Live reload, temporary edits, agent frames and recovery passed")
 
 
 try:
@@ -82,7 +130,7 @@ try:
     send({"method": "notifications/initialized"})
     assert rpc("ping")["result"] == {}
     assert {t["name"] for t in rpc("tools/list")["result"]["tools"]} == {
-        "review", "play", "pause", "status", "seek", "notes", "pauses", "render", "voices"}
+        "review", "play", "pause", "status", "seek", "notes", "pauses", "render", "voices", "frame", "preview"}
     assert rpc("tools/call", name="invalid")["error"]["code"] == -32602
     tool("seek", fail=True, seconds=True)
     tool("seek", fail=True, seconds=-1)
@@ -96,6 +144,7 @@ try:
         assert "Outside" in tool("notes", fail=True, movie=str(linked))
         recipe = allowed / "job.json"
         recipe.write_text(json.dumps({"mode": "sdr", "clips": [{"file": "movie.mov"}]}))
+        assert "Outside" in tool("frame", fail=True, recipe=str(recipe), seconds=0)
         assert "Outside" in tool("render", fail=True, recipe=str(recipe), output=str(allowed / "output.mov"))
     print("MCP protocol and validation passed")
     if len(sys.argv) > 2:

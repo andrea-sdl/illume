@@ -1,5 +1,11 @@
 # Release history
 
+## 0.2.0
+
+- Preview recipes in the native player and reload saved edits at the current position.
+- Try temporary overlay changes, disable saved layers and inspect frames over CLI or MCP.
+- Stream timestamped JPEG samples to standard output without exporting a movie.
+
 ## 0.1.0
 
 - Ship illume, illume-focus and illume-stabilize together.

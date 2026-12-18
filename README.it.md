@@ -316,3 +316,19 @@ Il test cambia il filmato nella finestra attiva e avvia l'audio per un secondo.
   `"mode":"pq","convertSDR":true`. Il file intermedio usa HEVC Main 10.
 - [Esempi di titolo e sottotitoli](Examples/TalkingHead/README.md).
   Il test completo `verify-mcp.py` richiede un video con audio stereo.
+
+## Anteprima senza esportazione
+
+```sh
+illume preview progetto.json 4.5
+illume preview progetto.json 4.5 '{"index":0,"remove":true}'
+illume preview progetto.json 4.5
+```
+
+Il secondo comando esclude il primo livello solo in memoria. Il terzo
+ripristina il progetto salvato. Durante la riproduzione salva il JSON
+per vedere le modifiche. Controlla `revision` e `previewError` con
+`illume status`. Premi N per annotare il punto. Dopo un cambio dei tagli
+ricontrolla i tempi delle note. Per disattivare un livello anche nel video
+esportato usa `"enabled":false`. I comandi `frame` e `stream` inviano
+fotogrammi su standard output. Vedi la [guida per gli agenti](README.md#sample-frames-for-an-agent).

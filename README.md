@@ -62,6 +62,52 @@ to read JSON. To propose silence cuts, run
 `illume pauses result.mov result.pauses.json` and reopen the film. Review the
 markers before rendering the recipe. A quiet section may be intentional.
 
+## Watch a draft without exporting
+
+```sh
+illume preview edit.json 4.5
+illume play
+illume status
+```
+
+Save the recipe while the player is open. Illume checks the JSON file every
+350 ms, rebuilds the playback timeline and restores your position. A save
+can briefly interrupt playback. Automatic speaker analysis runs again on
+reload. Use explicit shots for faster iteration. Save the recipe again
+after changing a separate image or style file. During note entry or a marked
+range, refresh waits for you to finish. Check `revision` and `previewError`
+in status. Notes belong to the recipe timeline. After changing cuts, check
+the note times again.
+
+For a recipe with overlays, try a change in memory. Layer indices start
+at zero. Omitting the edit restores the version on disk.
+
+```sh
+illume preview edit.json 4.5 '{"index":0,"remove":true}'
+illume preview edit.json 4.5
+```
+
+Pass `{"layer":{"style":"title","text":"Hello","start":4,"end":6}}`
+to add a title using an existing text style. Include `"index":0` alongside
+`layer` to replace the first layer. Each invocation starts from the saved
+recipe. To persist a change, edit the JSON. Set `"enabled":false` on a
+layer to skip it and its audio during playback and export.
+
+### Sample frames for an agent
+
+```sh
+illume frame edit.json 4.5 | your-image-reader
+illume stream edit.json 4 8 0.25 | your-json-reader
+```
+
+Replace the readers with programs accepting standard input. The first
+command emits a JPEG. The second emits eight JSON lines at quarter-second
+timeline intervals, each with `seconds` and a base64 `jpeg`. Both accept
+the same optional final edit argument. A stream samples one recipe snapshot
+as fast as decoding permits, up to 300 frames, with a 1280-pixel maximum
+edge requested. Start another stream to inspect a new edit. JPEG samples
+are for framing and timing. Use the player for sound and HDR review.
+
 ## Production recipes
 
 - `illume voices input.mov centered.wav` averages two microphones into stereo.
@@ -96,8 +142,13 @@ codex mcp add illume -- "$(command -v illume)" mcp --root "$PWD"
 
 Other clients can run the same binary with arguments `mcp --root DIRECTORY`.
 Repeat `--root` for additional directories. The default is the current directory.
-Use absolute paths for MCP arguments. The nine tools are `review`, `status`,
+Use absolute paths for MCP arguments. The tools are `preview`, `frame`, `review`, `status`,
 `play`, `pause`, `seek`, `notes`, `voices`, `pauses` and `render`.
+Call `frame` with `recipe`, `seconds` and optionally an `edit` object to
+receive an image. Repeat with the same timestamp and a different edit to
+compare. Pass the same arguments to `preview` to show the change locally.
+Use `notes` with the recipe path as `movie` to read feedback. Both preview
+tools work without writing a movie or starting a network listener.
 To unregister from Codex run `codex mcp remove illume`.
 
 [Security and privacy](SECURITY.md) · [Contributing and tests](CONTRIBUTING.md) ·

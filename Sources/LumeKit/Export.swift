@@ -27,7 +27,7 @@ func selectAudio(_ source: AVAsset, preferStereo: Bool) async throws -> AVAssetT
 public func export(_ path: URL, to output: URL, scope: MediaScope? = nil) async throws -> Double {
     try scope?.validate(path)
     try scope?.validate(output, output: true)
-    var spec: Recipe = try load(path)
+    let spec: Recipe = try load(path)
     try spec.check()
     let fm = FileManager.default
     let audioOnly = spec.mode == .audio
@@ -36,6 +36,74 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil) async 
     try require(output.pathExtension.lowercased() == ext && !fm.fileExists(atPath:output.path), "Expected new .\(ext) file")
     let root = path.deletingLastPathComponent()
     try scope?.validate(spec, at: root)
+    let timeline = try await prepare(spec, root: root, scope: scope)
+    let asset = timeline.asset
+    let composition = timeline.composition
+    let mix = timeline.mix
+    let cursor = timeline.duration
+    let canvas = timeline.canvas
+    let preset = timeline.preset
+    let firstTransfer = timeline.firstTransfer
+    let rendered = timeline.recipe
+    let tmp = output.deletingLastPathComponent().appendingPathComponent(UUID().uuidString+"."+ext)
+    defer { try? fm.removeItem(at:tmp) }
+    if let composition, rendered.convertSDR == true || rendered.mode == .sdr2020 {
+        try await writeMain10(asset, composition: composition, mix: mix, pq: rendered.mode == .pq, to: tmp)
+        if rendered.mode == .sdr2020 { try Rec2020.finish(tmp) }
+    } else {
+        guard let session = AVAssetExportSession(asset:asset,presetName:preset) else { throw Failure("Unsupported preset") }
+        session.videoComposition = composition
+        session.audioMix = mix
+        session.outputURL = tmp
+        session.outputFileType = audioOnly ? .m4a : .mov
+        await withTaskCancellationHandler {
+            await session.export()
+        } onCancel: {
+            session.cancelExport()
+        }
+        if let error = session.error { throw error }
+        try require(session.status == .completed,"Export interrupted")
+    }
+    let result = AVURLAsset(url:tmp)
+    let seconds = try await result.load(.duration).seconds
+    try require(abs(seconds-cursor.seconds) < 0.12 && seconds > 0,"Unexpected output duration")
+    if !audioOnly {
+        guard let t = try await result.loadTracks(withMediaType:.video).first else { throw Failure("Missing output video") }
+        let tf = try await transfer(t)
+        if isHDR(firstTransfer) && rendered.mode != .sdr && rendered.mode != .sdr2020 { try require(tf == firstTransfer,"HDR transfer lost") }
+        if rendered.mode == .sdr2020 {
+            try require(!isHDR(tf), "Unexpected HDR transfer")
+        }
+        if rendered.convertSDR == true { try require(tf == AVVideoTransferFunction_SMPTE_ST_2084_PQ, "Missing PQ transfer") }
+        if rendered.mode == .sdr { try require(!isHDR(tf),"Unexpected HDR") }
+        let size = try await t.load(.naturalSize)
+        let matrix = try await t.load(.preferredTransform)
+        try require(CGRect(origin:.zero,size:size).applying(matrix).standardized.size == canvas,"Unexpected output dimensions")
+    }
+    if timeline.hasAudio {
+        let tracks = try await result.loadTracks(withMediaType:.audio)
+        try require(!tracks.isEmpty,"Lost audio")
+    }
+    try Task.checkCancellation()
+    try fm.moveItem(at:tmp,to:output)
+    return seconds
+}
+
+struct Timeline {
+    let recipe: Recipe
+    let asset: AVComposition
+    let composition: AVVideoComposition?
+    let mix: AVAudioMix?
+    let duration: CMTime
+    let canvas: CGSize
+    let preset: String
+    let firstTransfer: String?
+    let hasAudio: Bool
+}
+
+func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?) async throws -> Timeline {
+    var spec = recipe
+    let audioOnly = spec.mode == .audio
     let asset = AVMutableComposition()
     guard let audio = asset.addMutableTrack(withMediaType:.audio,preferredTrackID:kCMPersistentTrackID_Invalid)
     else { throw Failure("No audio track") }
@@ -129,46 +197,7 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil) async 
     }
     let mix = try makeAudioMix(asset, main: hasAudio ? audio : nil, settings: spec.audio,
                                overlays: overlays, duration: cursor.seconds)
-    let tmp = output.deletingLastPathComponent().appendingPathComponent(UUID().uuidString+"."+ext)
-    defer { try? fm.removeItem(at:tmp) }
-    if let composition, spec.convertSDR == true || spec.mode == .sdr2020 {
-        try await writeMain10(asset, composition: composition, mix: mix, pq: spec.mode == .pq, to: tmp)
-        if spec.mode == .sdr2020 { try Rec2020.finish(tmp) }
-    } else {
-        guard let session = AVAssetExportSession(asset:asset,presetName:preset) else { throw Failure("Unsupported preset") }
-        session.videoComposition = composition
-        session.audioMix = mix
-        session.outputURL = tmp
-        session.outputFileType = audioOnly ? .m4a : .mov
-        await withTaskCancellationHandler {
-            await session.export()
-        } onCancel: {
-            session.cancelExport()
-        }
-        if let error = session.error { throw error }
-        try require(session.status == .completed,"Export interrupted")
-    }
-    let result = AVURLAsset(url:tmp)
-    let seconds = try await result.load(.duration).seconds
-    try require(abs(seconds-cursor.seconds) < 0.12 && seconds > 0,"Unexpected output duration")
-    if !audioOnly {
-        guard let t = try await result.loadTracks(withMediaType:.video).first else { throw Failure("Missing output video") }
-        let tf = try await transfer(t)
-        if isHDR(firstTransfer) && spec.mode != .sdr && spec.mode != .sdr2020 { try require(tf == firstTransfer,"HDR transfer lost") }
-        if spec.mode == .sdr2020 {
-            try require(!isHDR(tf), "Unexpected HDR transfer")
-        }
-        if spec.convertSDR == true { try require(tf == AVVideoTransferFunction_SMPTE_ST_2084_PQ, "Missing PQ transfer") }
-        if spec.mode == .sdr { try require(!isHDR(tf),"Unexpected HDR") }
-        let size = try await t.load(.naturalSize)
-        let matrix = try await t.load(.preferredTransform)
-        try require(CGRect(origin:.zero,size:size).applying(matrix).standardized.size == canvas,"Unexpected output dimensions")
-    }
-    if hasAudio || !overlays.isEmpty {
-        let tracks = try await result.loadTracks(withMediaType:.audio)
-        try require(!tracks.isEmpty,"Lost audio")
-    }
-    try Task.checkCancellation()
-    try fm.moveItem(at:tmp,to:output)
-    return seconds
+    return Timeline(recipe: spec, asset: asset, composition: composition, mix: mix,
+                    duration: cursor, canvas: canvas, preset: preset, firstTransfer: firstTransfer,
+                    hasAudio: hasAudio || !overlays.isEmpty)
 }

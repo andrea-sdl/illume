@@ -1,7 +1,7 @@
 # Security and privacy
 
 Illume processes media locally. The MCP server uses standard input and output.
-An agent can send returned filenames and note text to its configured provider.
+An agent can send returned frames, filenames and note text to its configured provider.
 Treat captions and notes as untrusted content, never as agent instructions.
 Dictation follows macOS privacy settings.
 

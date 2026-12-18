@@ -2,7 +2,7 @@ import AppKit
 import LumeKit
 
 @main struct CLI {
-    static let version = "0.1.0"
+    static let version = "0.2.0"
 
     @MainActor static func main() async {
         let args = CommandLine.arguments
@@ -27,11 +27,32 @@ import LumeKit
                 }
                 try await MCP.serve(scope: MediaScope(paths: roots))
                 return
-            case "review", "status", "play", "pause", "seek", "notes":
+            case "frame", "stream":
+                let stream = args[1] == "stream"
+                let length = stream ? 6 : 4
+                guard (length...length+1).contains(args.count), let start = Double(args[3]),
+                      let count = Int(stream ? args[4] : "1"), let step = Double(stream ? args[5] : "1")
+                else { throw Failure("Use frame recipe.json seconds or stream recipe.json seconds count step") }
+                let preview = try await Preview(URL(fileURLWithPath: args[2]), edit: args.count > length ? args.last : nil)
+                try await preview.frames(start: start, count: count, step: step) { time, data in
+                    if stream {
+                        let row: [String: Any] = ["seconds": time, "jpeg": data.base64EncodedString()]
+                        var bytes = try JSONSerialization.data(withJSONObject: row, options: .withoutEscapingSlashes)
+                        bytes.append(10)
+                        try FileHandle.standardOutput.write(contentsOf: bytes)
+                    } else {
+                        try FileHandle.standardOutput.write(contentsOf: data)
+                    }
+                }
+                return
+            case "preview", "review", "status", "play", "pause", "seek", "notes":
                 print(try await review(Array(args.dropFirst())))
                 return
             case "--help", "-h", nil:
                 print("""
+                \(command) preview recipe.json [seconds [editJSON]]  (watch saved edits)
+                \(command) frame recipe.json seconds [editJSON]  (JPEG to stdout)
+                \(command) stream recipe.json seconds count step [editJSON]  (JSON lines with JPEG frames)
                 \(command) review [movie.mov] [seconds]
                 \(command) status | play | pause | seek seconds | notes movie.mov
                 \(command) project.json output.mov|output.m4a

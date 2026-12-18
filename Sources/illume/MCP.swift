@@ -24,7 +24,9 @@ enum MCP {
         var schema: Object {
             var fields = Object()
             for key in required + optional {
-                if key == "seconds" {
+                if key == "edit" {
+                    fields[key] = ["type": "object", "description": "Temporary overlay edit. Append with layer, replace with index and layer, or remove with index and remove true. Index starts at zero. Supply seconds."]
+                } else if key == "seconds" {
                     fields[key] = ["type": "number", "minimum": 0] as Object
                 } else {
                     fields[key] = ["type": "string", "description": "Absolute local path", "pattern": "^/"]
@@ -40,7 +42,12 @@ enum MCP {
             var values = [name]
             for key in required + optional {
                 if args[key] == nil && optional.contains(key) { continue }
-                if key == "seconds" {
+                if key == "edit" {
+                    guard let edit = args[key] as? Object, args["seconds"] != nil else {
+                        throw Failure("Temporary edit requires seconds and an edit object")
+                    }
+                    values.append(String(decoding: try JSONSerialization.data(withJSONObject: edit), as: UTF8.self))
+                } else if key == "seconds" {
                     guard let number = args[key] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID()
                     else { throw Failure("Expected seconds as a number") }
                     values.append(number.stringValue)
@@ -54,6 +61,14 @@ enum MCP {
                 }
             }
             switch name {
+            case "frame":
+                guard let start = Double(values[2]) else { throw Failure("Invalid frame time") }
+                let preview = try await Preview(URL(fileURLWithPath: values[1]), scope: scope, edit: values.dropFirst(3).first)
+                var encoded = ""
+                try await preview.frames(start: start, count: 1, step: 1) { _, data in
+                    encoded = data.base64EncodedString()
+                }
+                return encoded
             case "voices":
                 try await centerVoices(URL(fileURLWithPath: values[1]), to: URL(fileURLWithPath: values[2]))
                 return "Wrote centered stereo audio to \(values[2])"
@@ -69,6 +84,8 @@ enum MCP {
     }
 
     private static let tools = [
+        Tool("frame", "Sample the composed recipe at a timeline second as a JPEG without exporting.", ["recipe", "seconds"], optional: ["edit"]),
+        Tool("preview", "Watch a local recipe in Review and reload saved edits.", ["recipe"], optional: ["seconds", "edit"]),
         Tool("review", "Open a movie in Illume Review, optionally paused at a timestamp.", ["movie"], optional: ["seconds"]),
         Tool("status", "Read the open movie, playhead, playback and note status."),
         Tool("play", "Resume playback in Illume Review."),
@@ -154,7 +171,11 @@ enum MCP {
                   let args = (params["arguments"] ?? Object()) as? Object else { return error(-32602, "Invalid tool call") }
             do {
                 let text = try await tool.call(args, scope: scope)
-                result = ["content": [["type": "text", "text": text]]]
+                if name == "frame" {
+                    result = ["content": [["type": "image", "mimeType": "image/jpeg", "data": text]]]
+                } else {
+                    result = ["content": [["type": "text", "text": text]]]
+                }
             } catch {
                 result = ["isError": true, "content": [["type": "text", "text": String(describing: error)]]]
             }

@@ -133,7 +133,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
     var prepared = [Overlay]()
     var audio = [MixInput]()
     var trackIDs = [CMPersistentTrackID]()
-    for layer in spec.layers ?? [] {
+    for layer in spec.layers ?? [] where layer.enabled != false {
         guard let look = styles[layer.style] else { throw Failure("Unknown style: \(layer.style)") }
         let a = layer.start ?? 0, b = layer.end ?? duration
         try require(a >= 0 && a < b && b <= duration+0.0001 && (layer.fade ?? 0) >= 0 && (layer.fadeOut ?? 0) >= 0, "Invalid overlay times")

@@ -1,13 +1,14 @@
 import AVKit
 import LumeKit
 
-private let portName = "local.illume.review.\(getuid())" as CFString
+private let portName = "local.illume.review.v2.\(getuid())" as CFString
 
 private struct Command: Codable {
     let action: String
     var movie: URL?
     var seconds: Double?
     var roots: [String]?
+    var edit: String?
 }
 
 private struct State: Codable {
@@ -16,6 +17,9 @@ private struct State: Codable {
     var playing: Bool?
     var notes: Int?
     var editing: Bool?
+    var preview: String?
+    var revision: Int?
+    var previewError: String?
     var error: String?
 }
 
@@ -38,22 +42,35 @@ extension Session {
     }
 
     private func apply(_ command: Command) -> State {
-        if let paths = command.roots, let active = command.movie ?? movie {
+        if let paths = command.roots {
             do {
                 let allowed = try MediaScope(paths: paths)
-                try allowed.validate(active)
+                if let target = command.movie {
+                    try allowed.validate(target)
+                } else if command.action == "status", let previewURL, revision == 0 {
+                    try allowed.validate(previewURL)
+                    return State(preview: previewURL.path, revision: 0, previewError: previewError)
+                } else {
+                    if let movie { try allowed.validate(movie) }
+                    if let previewURL { try allowed.validate(previewURL) }
+                }
             } catch { return State(error: "Movie outside configured media roots") }
         }
         if command.action != "status" && point != nil { return State(error: "Finish the open note first") }
-        if command.action == "review", command.movie != nil, anchor != nil {
+        if ["review", "preview"].contains(command.action), command.movie != nil, anchor != nil {
             return State(error: "Finish or clear the marked range first")
         }
-        if command.action != "review" && command.action != "status" && movie == nil {
+        if !["review", "preview", "status"].contains(command.action) && movie == nil {
             return State(error: "Open a movie first")
         }
         switch command.action {
-        case "review":
-            if let url = command.movie {
+        case "review", "preview":
+            if command.action == "preview", let url = command.movie {
+                do {
+                    let scope = try command.roots.map { try MediaScope(paths: $0) }
+                    watch(url, seconds: command.seconds, scope: scope, edit: command.edit)
+                } catch { return State(error: String(describing: error)) }
+            } else if let url = command.movie {
                 guard url.isFileURL, FileManager.default.isReadableFile(atPath: url.path) else {
                     return State(error: "Unreadable movie")
                 }
@@ -67,7 +84,7 @@ extension Session {
         case "status", "seek": break
         default: return State(error: "Unknown control")
         }
-        if let seconds = command.seconds {
+        if command.action != "preview", let seconds = command.seconds {
             guard seconds >= 0, seconds < 1e12, let item = player.currentItem,
                   !item.duration.seconds.isFinite || seconds <= item.duration.seconds else {
                 return State(error: "Invalid movie position")
@@ -75,13 +92,22 @@ extension Session {
             seek(seconds)
         }
         return State(movie: movie?.path, seconds: command.seconds ?? now, playing: player.rate != 0,
-                     notes: notes.count, editing: point != nil)
+                     notes: notes.count, editing: point != nil, preview: previewURL?.path,
+                     revision: previewURL == nil ? nil : revision, previewError: previewError)
     }
 }
 
 func review(_ args: [String], scope: MediaScope? = nil) async throws -> String {
     var command = Command(action: args[0], roots: scope?.roots.map(\.path))
     switch args[0] {
+    case "preview":
+        guard (2...4).contains(args.count) else { throw Failure("Expected recipe and optional seconds") }
+        let url = URL(fileURLWithPath: args[1]).standardizedFileURL
+        try scope?.validate(url)
+        guard FileManager.default.isReadableFile(atPath: url.path) else { throw Failure("Unreadable recipe") }
+        command.movie = url
+        if args.count >= 3 { command.seconds = try position(args[2]) }
+        if args.count == 4 { command.edit = args[3] }
     case "notes", "review":
         guard args.count <= 3 else { throw Failure("Expected movie and optional seconds") }
         if args.count > 1 {
@@ -120,7 +146,7 @@ func review(_ args: [String], scope: MediaScope? = nil) async throws -> String {
     }
 
     var remote = CFMessagePortCreateRemote(nil, portName)
-    if remote == nil && command.action == "review" {
+    if remote == nil && ["review", "preview"].contains(command.action) {
         let process = Process()
         process.executableURL = Bundle.main.executableURL
         process.arguments = ["--review-window"]
@@ -143,6 +169,17 @@ func review(_ args: [String], scope: MediaScope? = nil) async throws -> String {
     }
     let state = try JSONDecoder().decode(State.self, from: bytes as Data)
     if let error = state.error { throw Failure(error) }
+    if command.action == "preview" {
+        for _ in 0..<100 {
+            try await Task.sleep(for: .milliseconds(50))
+            let response = try await review(["status"], scope: scope)
+            let current = try JSONDecoder().decode(State.self, from: Data(response.utf8))
+            guard current.preview == command.movie?.path else { throw Failure("Preview was replaced") }
+            if let error = current.previewError { throw Failure(error) }
+            if (current.revision ?? 0) > 0 { return response }
+        }
+        throw Failure("Preview not ready. Check status for the current revision.")
+    }
     return String(decoding: bytes as Data, as: UTF8.self)
 }
 

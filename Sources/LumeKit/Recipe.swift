@@ -31,6 +31,7 @@ struct Look: Decodable {
     let font, color: String?
 }
 struct Layer: Decodable {
+    var enabled: Bool? = nil
     let style: String
     let text, file, font: String?
     let highlight: Int?
@@ -80,7 +81,7 @@ struct Recipe: Decodable {
     let clips: [Clip]
     let audio: AudioSettings?
     let styles, lut: String?
-    let layers: [Layer]?
+    var layers: [Layer]?
     let fps: Int?
     func check() throws {
         try require(!clips.isEmpty, "Empty timeline")
