@@ -11,7 +11,7 @@ func load<T: Decodable>(_ url: URL) throws -> T {
     try JSONDecoder().decode(T.self, from: Data(contentsOf: url))
 }
 enum Mode: String, Decodable { case copy, audio, sdr, hlg, pq }
-struct Clip: Decodable {
+struct Clip: Codable {
     let file: String
     let start, end: Double?
     func bounds(_ seconds: Double) throws -> Range<Double> {
@@ -21,33 +21,72 @@ struct Clip: Decodable {
     }
 }
 struct Look: Decodable {
-    enum Kind: String, Decodable { case gradient, text, image }
+    enum Kind: String, Decodable { case gradient, text, image, video }
     let kind: Kind
     let x, y, width, height, opacity, size: Double?
+    enum Direction: String, Decodable { case bottom, right }
+    let direction: Direction?
+    let centered, outline: Bool?
     let font, color: String?
 }
 struct Layer: Decodable {
     let style: String
     let text, file, font: String?
-    let start, end, fade: Double?
+    let highlight: Int?
+    let keyframes: [Keyframe]?
+    let sourceStart: Double?
+    let audio: AudioSettings?
+    let start, end, fade, fadeOut: Double?
+
+    func videoRange(duration: Double, available: Double) throws -> Range<Double> {
+        let offset = sourceStart ?? 0
+        let length = (end ?? duration) - (start ?? 0)
+        try require(offset >= 0 && length > 0 && offset + length <= available + 0.000001,
+                    "Video overlay exceeds source: \(style)")
+        return offset..<(offset + length)
+    }
+
     func alpha(_ time: Double, _ duration: Double) -> Double {
         let a = start ?? 0, b = end ?? duration
         guard time >= a && time < b else { return 0 }
-        guard let f = fade, f > 0 else { return 1 }
-        return min(1, min(time-a,b-time)/f)
+        let entry = fade ?? 0
+        let exit = fadeOut ?? entry
+        var opacity = 1.0
+        if entry > 0 { opacity = min(opacity, (time-a)/entry) }
+        if exit > 0 { opacity = min(opacity, (b-time)/exit) }
+        return opacity
     }
 }
 struct Recipe: Decodable {
-    let mode: Mode
+    var mode: Mode
+    enum Layout: String, Decodable { case landscape, reel }
+    let layout: Layout?
+    let focus, stabilization: String?
+
+    func outputSize(_ source: CGSize) -> CGSize {
+        switch layout {
+        case .landscape: return CGSize(width: 1920, height: 1080)
+        case .reel: return CGSize(width: 1080, height: 1920)
+        case nil: return source
+        }
+    }
+
     let clips: [Clip]
+    let audio: AudioSettings?
     let styles, lut: String?
     let layers: [Layer]?
     let fps: Int?
     func check() throws {
         try require(!clips.isEmpty, "Empty timeline")
+        try require(mode != .copy || audio == nil, "Mixing requires rendering")
         if mode == .copy || mode == .audio {
-            try require((layers ?? []).isEmpty && lut == nil && fps == nil, "Effects require rendering")
+            try require((layers ?? []).isEmpty && lut == nil && fps == nil && layout == nil && stabilization == nil, "Effects require rendering")
         }
+        if stabilization != nil {
+            try require(clips.count == 1 && (clips.first?.start ?? 0) == 0 && clips.first?.end == nil,
+                        "Stabilization requires one complete source clip")
+        }
+        try require(focus == nil || layout == .reel, "Focus requires reel layout")
         if let fps { try require((1...120).contains(fps), "Invalid fps") }
         if mode != .sdr { try require(lut == nil, "Only linear SDR LUTs supported") }
     }
@@ -82,5 +121,21 @@ struct Cube {
         try require(size > 0 && values.count == 4*size*size*size, "Incomplete LUT")
         n = size
         data = values.withUnsafeBytes { Data($0) }
+    }
+}
+
+struct FocusPath {
+    let points: [Double]
+
+    init(_ values: [Double]) throws {
+        try require(!values.isEmpty && values.allSatisfy { (0...1).contains($0) }, "Invalid focus path")
+        points = values
+    }
+
+    func center(at seconds: Double) -> Double {
+        let position = min(max(0, seconds * 5), Double(points.count - 1))
+        let index = Int(position)
+        let next = min(index + 1, points.count - 1)
+        return points[index] + (points[next] - points[index]) * (position - Double(index))
     }
 }

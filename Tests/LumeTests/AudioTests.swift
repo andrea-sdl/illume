@@ -1,0 +1,65 @@
+import XCTest
+@testable import LumeKit
+
+final class AudioTests: XCTestCase {
+    func testFadeAndKeyframesMultiply() throws {
+        let mix = AudioSettings(volume: 0.2, fadeIn: 1, fadeOut: 1,
+            keyframes: [.init(time: 1, volume: 0.8), .init(time: 3, volume: 0.4)], ducking: nil)
+        try mix.check(duration: 4)
+        XCTAssertEqual(mix.gain(at: 0, duration: 4), 0)
+        XCTAssertEqual(mix.gain(at: 0.5, duration: 4), 0.25, accuracy: 1e-6)
+        XCTAssertEqual(mix.gain(at: 2, duration: 4), 0.6, accuracy: 1e-6)
+        XCTAssertEqual(mix.gain(at: 3.5, duration: 4), 0.2, accuracy: 1e-6)
+        XCTAssertEqual(mix.gain(at: 4, duration: 4), 0)
+    }
+
+    func testDuckingBridgesBriefPausesAndReleases() throws {
+        let levels = AudioLevels(db: [-80,-80,-80,-20,-80,-20,-80,-80,-80,-80])
+        let ranges = levels.activeRanges(threshold: -42, hold: 0.04)
+        let duck = Ducking(thresholdDB: -42, floor: 0.2, attack: 0.04, hold: 0.04, release: 0.08)
+        XCTAssertEqual(ranges.count, 1)
+        XCTAssertEqual(duck.gain(at: 0, ranges: ranges), 1)
+        XCTAssertEqual(duck.gain(at: 0.04, ranges: ranges), 0.6, accuracy: 1e-6)
+        XCTAssertEqual(duck.gain(at: 0.09, ranges: ranges), 0.2)
+        XCTAssertEqual(duck.gain(at: 0.2, ranges: ranges), 0.6, accuracy: 1e-6)
+        XCTAssertEqual(duck.gain(at: 0.3, ranges: ranges), 1)
+        XCTAssertEqual(duck.gain(at: 0.1, ranges: []), 1)
+    }
+
+    func testInvalidAudioAutomation() {
+        let duplicate = VolumeKey(time: 0.2, volume: 0.8)
+        let invalid = AudioSettings(volume: 1, fadeIn: nil, fadeOut: nil, keyframes: [duplicate,duplicate], ducking: nil)
+        XCTAssertThrowsError(try invalid.check(duration: 4))
+        let fades = AudioSettings(volume: 1, fadeIn: 2, fadeOut: 3, keyframes: nil, ducking: nil)
+        XCTAssertThrowsError(try fades.check(duration: 4))
+        let bad = Ducking(thresholdDB: -36, floor: 0.1, attack: 0, hold: 0.1, release: 1)
+        XCTAssertThrowsError(try bad.check())
+    }
+
+    func testPausePlanKeepsEndsAndMapsTimeAcrossTwoEdits() throws {
+        var levels = [Double](repeating: -18, count: 500)
+        for range in [0..<55,100..<160,180..<205,250..<310,440..<500] {
+            for i in range { levels[i] = -70 }
+        }
+        let cuts = try AudioLevels(db: levels).pauses(duration: 10, fps: 30, threshold: -50, minimum: 1, retain: 0.6)
+        XCTAssertEqual(cuts.count, 2)
+        XCTAssertEqual(cuts.first?.cutStart, 2.3)
+        XCTAssertEqual(cuts.first?.cutEnd, 2.9)
+        XCTAssertEqual(try XCTUnwrap(cuts.last).outputTime, 4.7, accuracy: 1e-6)
+    }
+
+    func testFrameMatchingUsesMeanBrightnessChange() {
+        XCTAssertEqual(CutMatcher.difference([0,255], [0,255]), 0)
+        XCTAssertEqual(CutMatcher.difference([0,255], [255,255]), 0.5)
+        XCTAssertEqual(CutMatcher.difference([], [255]), 1)
+    }
+
+    func testMutedByDefaultAndCopyRequiresUnchangedAudio() throws {
+        let decoder = JSONDecoder()
+        let overlay = try decoder.decode(Layer.self, from: Data(#"{"style":"video"}"#.utf8))
+        XCTAssertNil(overlay.audio)
+        let source = #"{"mode":"copy","clips":[{"file":"v.mov"}],"audio":{"volume":0.5}}"#
+        let recipe = try decoder.decode(Recipe.self, from: Data(source.utf8))
+        XCTAssertThrowsError(try recipe.check())
+    }
+}

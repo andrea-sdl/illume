@@ -5,8 +5,19 @@ import AppKit
 
 private struct Overlay {
     let layer: Layer
-    let image: CIImage
-    init(_ l: Layer, _ s: Look, _ canvas: CGSize, _ root: URL) throws {
+    enum Content {
+        case still(CIImage)
+        case video(VideoLayer, CGRect, Double)
+    }
+    let content: Content
+    let animation: Animation?
+
+    init(_ l: Layer, _ s: Look, _ canvas: CGSize, _ root: URL,
+         asset: AVMutableComposition, duration: Double, mode: Mode) async throws {
+        let length = (l.end ?? duration) - (l.start ?? 0)
+        animation = try l.keyframes.map { try Animation($0, duration: length) }
+        try require(l.audio == nil || s.kind == .video, "Layer audio requires video")
+        try require(l.sourceStart == nil || s.kind == .video, "sourceStart requires video")
         layer = l
         let w = canvas.width, h = canvas.height
         let x = s.x ?? 0, y = s.y ?? 0, width = s.width ?? (1-x), height = s.height ?? (1-y)
@@ -18,32 +29,73 @@ private struct Overlay {
         let color = NSColor(srgbRed: CGFloat(rgb >> 16)/255, green: CGFloat((rgb >> 8)&255)/255, blue: CGFloat(rgb&255)/255, alpha: opacity)
         switch s.kind {
         case .gradient:
+            var solid = CIVector(x:0,y:box.minY)
+            var clear = CIVector(x:0,y:box.maxY)
+            if s.direction == .right {
+                solid = CIVector(x:box.maxX,y:0)
+                clear = CIVector(x:box.minX,y:0)
+            }
             guard let gradient = CIFilter(name:"CILinearGradient",parameters:[
-                "inputPoint0": CIVector(x:0,y:box.minY), "inputPoint1": CIVector(x:0,y:box.maxY),
+                "inputPoint0": solid, "inputPoint1": clear,
                 "inputColor0": CIColor(cgColor:color.cgColor),
                 "inputColor1": CIColor(cgColor:color.withAlphaComponent(0).cgColor)
             ])?.outputImage else { throw Failure("Gradient failed") }
-            image = gradient.cropped(to:box)
+            content = .still(gradient.cropped(to:box))
         case .text:
             guard let text = l.text, !text.isEmpty else { throw Failure("Missing text") }
             let name = l.font ?? s.font ?? "HelveticaNeue-Bold"
             let size = (s.size ?? 0.06)*h
-            guard size > 0, size <= h, let font = NSFont(name:name,size:size) else { throw Failure("Invalid font or size: \(name)") }
-            let label = NSAttributedString(string:text,attributes:[.font:font,.foregroundColor:color])
+            try require(size > 0 && size <= h, "Invalid font size")
+            let font: NSFont
+            switch name {
+            case "system-semibold":
+                font = NSFont.systemFont(ofSize: size, weight: .semibold)
+            case "system-serif":
+                guard let descriptor = NSFont.systemFont(ofSize: size).fontDescriptor.withDesign(.serif),
+                      let serif = NSFont(descriptor: descriptor, size: size) else { throw Failure("Missing serif font") }
+                font = serif
+            default:
+                guard let named = NSFont(name: name, size: size) else { throw Failure("Invalid font: \(name)") }
+                font = named
+            }
+            let label = NSMutableAttributedString(string:text,attributes:[.font:font,.foregroundColor:color])
+            if let index = l.highlight {
+                let words = text.split(whereSeparator: { $0.isWhitespace })
+                guard words.indices.contains(index) else { throw Failure("Invalid highlight index") }
+                let word = words[index]
+                let gold = NSColor(srgbRed: 1, green: 208/255, blue: 100/255, alpha: opacity)
+                label.addAttribute(.foregroundColor, value: gold, range: NSRange(word.startIndex..<word.endIndex, in: text))
+            }
             guard let glyphs = CIFilter(name:"CIAttributedTextImageGenerator",parameters:["inputText":label,"inputScaleFactor":1])?.outputImage
             else { throw Failure("Text rasterization failed") }
-            image = Self.place(glyphs,box,false)
+            var title = glyphs
+            if s.outline == true {
+                // Expand behind the glyphs to keep the fill and punctuation intact.
+                let radius = max(1, size * 0.075)
+                let border = glyphs.applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x:0,y:0,z:0,w:0),
+                    "inputGVector": CIVector(x:0,y:0,z:0,w:0),
+                    "inputBVector": CIVector(x:0,y:0,z:0,w:0)
+                ]).applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: radius])
+                title = glyphs.composited(over: border).cropped(to: glyphs.extent.insetBy(dx: -radius, dy: -radius))
+            }
+            content = .still(Self.place(title,box,false,centered: s.centered == true))
         case .image:
             guard let path = l.file, let img = CIImage(contentsOf:root.appendingPathComponent(path),options:[.applyOrientationProperty:true])
             else { throw Failure("Image missing") }
-            image = Self.place(img,box,true).alphaScaled(opacity)
+            content = .still(Self.place(img,box,true).alphaScaled(opacity))
+        case .video:
+            let video = try await VideoLayer(l, in: asset, root: root, duration: duration, mode: mode)
+            content = .video(video, box, opacity)
         }
     }
-    static func place(_ img: CIImage, _ box: CGRect, _ grow: Bool) -> CIImage {
+    static func place(_ img: CIImage, _ box: CGRect, _ grow: Bool, centered: Bool = false) -> CIImage {
         let r = img.extent
         var k = min(box.width/r.width,box.height/r.height)
         if !grow { k = min(1,k) }
-        return img.transformed(by:CGAffineTransform(a:k,b:0,c:0,d:k,tx:box.minX-k*r.minX,ty:box.minY-k*r.minY))
+        var left = box.minX
+        if centered { left = box.midX - k*r.width/2 }
+        return img.transformed(by:CGAffineTransform(a:k,b:0,c:0,d:k,tx:left-k*r.minX,ty:box.minY-k*r.minY))
     }
 }
 private extension CIImage {
@@ -52,39 +104,96 @@ private extension CIImage {
         return applyingFilter("CIColorMatrix",parameters:["inputAVector":CIVector(x:0,y:0,z:0,w:a)])
     }
 }
-func render(_ asset: AVComposition, _ spec: Recipe, _ root: URL, _ canvas: CGSize) throws -> AVVideoComposition {
+func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas: CGSize, toneMap: Bool) async throws -> (AVVideoComposition, [MixInput]) {
     guard let gpu = MTLCreateSystemDefaultDevice() else { throw Failure("Metal unavailable") }
-    let ctx = CIContext(mtlDevice:gpu,options:[.cacheIntermediates:false,
-        .workingFormat:CIFormat.RGBAh, .workingColorSpace:CGColorSpace(name:CGColorSpace.extendedLinearSRGB)!])
+    let sdr = spec.mode == .sdr
+    var spaceName = CGColorSpace.itur_709
+    if spec.mode == .hlg { spaceName = CGColorSpace.itur_2100_HLG }
+    if spec.mode == .pq { spaceName = CGColorSpace.itur_2100_PQ }
+    guard let space = CGColorSpace(name: spaceName),
+          let linear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB),
+          let track = asset.tracks(withMediaType: .video).first else { throw Failure("Missing render configuration") }
+    let mapper = try toneMap ? ToneMapper(size: track.naturalSize) : nil
+    let centers: [Double] = try spec.focus.map { try load(root.appendingPathComponent($0)) } ?? [0.5]
+    let focus = try FocusPath(centers)
+    let stabilization: Stabilization? = try spec.stabilization.map { try load(root.appendingPathComponent($0)) }
+    let display = CGRect(origin: .zero, size: track.naturalSize).applying(track.preferredTransform)
+    try stabilization?.check(size: display.size, duration: asset.duration.seconds)
+    let ctx = CIContext(mtlDevice: gpu, options: [
+        .cacheIntermediates: false, .workingFormat: CIFormat.RGBAh,
+        .workingColorSpace: sdr ? linear : space
+    ])
     let styles: [String:Look] = try spec.styles.map { try load(root.appendingPathComponent($0)) } ?? [:]
     let duration = asset.duration.seconds
-    let overlays = try (spec.layers ?? []).map { layer -> Overlay in
+    var prepared = [Overlay]()
+    var audio = [MixInput]()
+    var trackIDs = [CMPersistentTrackID]()
+    for layer in spec.layers ?? [] {
         guard let look = styles[layer.style] else { throw Failure("Unknown style: \(layer.style)") }
         let a = layer.start ?? 0, b = layer.end ?? duration
-        try require(a >= 0 && a < b && b <= duration+0.0001 && (layer.fade ?? 0) >= 0, "Invalid overlay times")
-        return try Overlay(layer,look,canvas,root)
-    }
-    let cube = try spec.lut.map { try Cube(String(contentsOf:root.appendingPathComponent($0),encoding:.utf8)) }
-    let video = AVMutableVideoComposition(asset:asset,applyingCIFiltersWithHandler: { request in
-        autoreleasepool {
-            var frame = request.sourceImage
-            let extent = frame.extent
-            if let cube {
-                frame = frame.applyingFilter("CIColorCube",parameters:["inputCubeDimension":cube.n,"inputCubeData":cube.data])
-            }
-            for overlay in overlays {
-                let a = overlay.layer.alpha(request.compositionTime.seconds,duration)
-                if a > 0 { frame = overlay.image.alphaScaled(a).composited(over:frame) }
-            }
-            request.finish(with:frame.cropped(to:extent),context:ctx)
+        try require(a >= 0 && a < b && b <= duration+0.0001 && (layer.fade ?? 0) >= 0 && (layer.fadeOut ?? 0) >= 0, "Invalid overlay times")
+        let overlay = try await Overlay(layer, look, canvas, root, asset: asset, duration: duration, mode: spec.mode)
+        if case .video(let source, _, _) = overlay.content {
+            trackIDs.append(source.id)
+            if let input = source.audio { audio.append(input) }
         }
-    })
+        prepared.append(overlay)
+    }
+    let overlays = prepared
+    let cube = try spec.lut.map { try Cube(String(contentsOf:root.appendingPathComponent($0),encoding:.utf8)) }
+    // AVFoundation measures y from the top, Core Image from the bottom.
+    let flip = CGAffineTransform(scaleX: 1, y: -1)
+    let transform = flip.concatenating(track.preferredTransform).concatenating(flip)
+    let bounds = CGRect(origin: .zero, size: canvas)
+    let video = AVMutableVideoComposition(propertiesOf: asset)
+    video.customVideoCompositorClass = Compositor.self
+    video.instructions = [FrameInstruction(track: track, duration: asset.duration, overlays: trackIDs) { source, output, request in
+        let time = request.compositionTime.seconds
+        var options: [CIImageOption: Any] = [:]
+        if !sdr { options[.colorSpace] = NSNull() }
+        let buffer = try mapper?.convert(source) ?? source
+        if toneMap { options[.colorSpace] = space }
+        var frame = CIImage(cvPixelBuffer: buffer, options: options).transformed(by: transform)
+        frame = frame.transformed(by: CGAffineTransform(translationX: -frame.extent.minX, y: -frame.extent.minY))
+        if let stabilization {
+            let adjustment = stabilization.transform(at: time, canvas: canvas, focus: focus.center(at: time))
+            frame = frame.transformed(by: adjustment)
+        } else if spec.layout != nil {
+            let scale = max(canvas.width / frame.extent.width, canvas.height / frame.extent.height)
+            let width = frame.extent.width * scale
+            let left = min(max(0, width * focus.center(at: time) - canvas.width / 2), max(0, width - canvas.width))
+            let bottom = (frame.extent.height * scale - canvas.height) / 2
+            frame = frame.transformed(by: CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: -left, ty: -bottom))
+        }
+        if let cube {
+            frame = frame.applyingFilter("CIColorCube",parameters:["inputCubeDimension":cube.n,"inputCubeData":cube.data])
+        }
+        for overlay in overlays {
+            let a = overlay.layer.alpha(time,duration)
+            guard a > 0 else { continue }
+            var image: CIImage
+            switch overlay.content {
+            case .still(let still):
+                image = still
+            case .video(let video, let box, let opacity):
+                image = Overlay.place(try video.frame(request, sdr: sdr), box, true).alphaScaled(opacity)
+            }
+            var alpha = a
+            if let animation = overlay.animation {
+                let pose = animation.pose(at: time - (overlay.layer.start ?? 0))
+                image = image.transformed(by: pose.transform(in: canvas, around: image.extent))
+                alpha *= pose.opacity
+            }
+            frame = image.alphaScaled(alpha).composited(over: frame)
+        }
+        ctx.render(frame, to: output, bounds: bounds, colorSpace: space)
+    }]
     video.renderSize = canvas
+    video.sourceTrackIDForFrameTiming = kCMPersistentTrackID_Invalid
     if let fps = spec.fps { video.frameDuration = CMTime(value:1,timescale:Int32(fps)) }
-    let sdr = spec.mode == .sdr
     video.colorPrimaries = sdr ? AVVideoColorPrimaries_ITU_R_709_2 : AVVideoColorPrimaries_ITU_R_2020
     video.colorYCbCrMatrix = sdr ? AVVideoYCbCrMatrix_ITU_R_709_2 : AVVideoYCbCrMatrix_ITU_R_2020
     video.colorTransferFunction = sdr ? AVVideoTransferFunction_ITU_R_709_2 :
         (spec.mode == .hlg ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_SMPTE_ST_2084_PQ)
-    return video
+    return (video, audio)
 }
