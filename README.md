@@ -13,10 +13,12 @@ targets macOS 26 or newer. Rendering needs a Metal device. The player needs
 a logged-in graphical session.
 
 The main branch doubles as a Homebrew tap. While the repository is private,
-you need Git read access and working GitHub credentials for both steps.
+you need Git read access and working GitHub credentials for both the tap and the source. Review Formula/illume.rb before trusting it.
+On Homebrew versions without the trust command, omit that step.
 
 ```sh
 brew tap andrea-sdl/illume https://github.com/andrea-sdl/illume.git
+brew trust --formula andrea-sdl/illume/illume
 brew install andrea-sdl/illume/illume
 illume --version
 ```

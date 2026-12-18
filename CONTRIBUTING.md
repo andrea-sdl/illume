@@ -24,7 +24,7 @@ python3 verify-main10.py .build/release/illume intro-sdr.mp4 sample-pq.mp4 signa
 python3 verify-mcp.py .build/release/illume stereo.mov
 ```
 
-Use a 30 fps HLG clip of at least 15 seconds, a 16:9 PQ sample, an SDR
+Use Python 3.12 or newer for the media checks. Use a 30 fps HLG clip of at least 15 seconds, a 16:9 PQ sample, an SDR
 intro and a signal-domain PQ conversion cube. The last command changes the
 review window and plays one second of sound. Check real dialogue, cut points,
 captions, review notes and highlights visually and by listening.
