@@ -68,12 +68,37 @@ markers before rendering the recipe. A quiet section may be intentional.
 
 ![Illume live preview with a point note, a range and Copy for AI](Examples/TalkingHead/review.png)
 
-Astra is the name of the editing agent in this example. Illume has no
-built-in chat or automatic notification. **Return saves your note locally.**
-Tell Astra when you are ready for a review. The agent needs access to the
-project through the CLI or [MCP](#connect-an-agent). Without that access,
-use **Copy for AI** and paste the timestamped JSON into chat. Copying sends
-nothing. Your chat provider can receive whatever you paste or your agent reads.
+Astra is the editing agent in this example. **Return saves your note locally.**
+An active agent with [MCP](#connect-an-agent) or CLI access can pick it up
+and reply inside Review. Illume cannot start a model or wake a closed chat.
+Your provider can receive whatever the agent reads.
+
+### Get replies while watching
+
+Open the draft and ask once in your agent chat.
+
+> Astra, for five minutes, use wait_notes on reel.json in 15-second intervals.
+> Repeat on timeout until the deadline. For each note, inspect the relevant
+> frames, show any change in a temporary preview, then use reply with the
+> returned token to tell me what changed. Leave the recipe and source alone.
+> Stop on error or when I pause feedback.
+
+While **Agent listening** appears, press **N**, type or dictate, then press
+**Return**. The reply appears under your note. **Stop waiting** (⇧⌘L)
+pauses this exchange for the open review. It does not revoke file access.
+If you resume with **Allow agent**, ask the agent to start waiting again.
+
+The agent calls `illume wait_notes reel.json 15` (0–30 seconds, default 15).
+It gets `{"timeout":true}` or a `pending` note and a `token`. This includes
+existing unanswered notes, earliest timestamp first. After checking the edit,
+it runs `illume reply reel.json "$token" "I kept the full pause."` with the
+returned token. The notes file stores one reply per revision. Editing a note
+clears its reply and invalidates the old token.
+
+### Review a batch manually
+
+Without agent access, use **Copy for AI** and paste the timestamped JSON into
+chat. Copying alone sends nothing.
 
 1. **Ask Astra to open the draft.** “Open the live recipe at 1.25 seconds.
    Keep the source and my saved edit intact.” Astra runs
@@ -137,6 +162,8 @@ with an illustrative absolute path. Use the actual path under your configured ro
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
+| `wait_notes` | `{"movie":"/project/reel.json","seconds":15}` | Next unanswered note and token, or timeout |
+| `reply` | `{"movie":"/project/reel.json","token":"<returned UUID>","text":"I kept the full pause."}` | Save a reply up to 4096 UTF-8 bytes |
 | `notes` | `{"movie":"/project/reel.json"}` | Saved points and ranges, in seconds |
 | `frame` | `{"recipe":"/project/reel.json","seconds":1.25}` | Original JPEG |
 | `frame` | `{"recipe":"/project/reel.json","seconds":1.25,"edit":{"index":1,"remove":true}}` | JPEG without the title |
@@ -231,7 +258,7 @@ codex mcp add illume -- "$(command -v illume)" mcp --root "$PWD"
 Other clients can run the same binary with arguments `mcp --root DIRECTORY`.
 Repeat `--root` for additional directories. The default is the current directory.
 Use absolute paths for MCP arguments. The tools are `preview`, `frame`, `review`, `status`,
-`play`, `pause`, `seek`, `notes`, `voices`, `pauses` and `render`.
+`play`, `pause`, `seek`, `notes`, `wait_notes`, `reply`, `voices`, `pauses` and `render`.
 Call `frame` with `recipe`, `seconds` and optionally an `edit` object to
 receive an image. Repeat with the same timestamp and a different edit to
 compare. Pass the same arguments to `preview` to show the change locally.

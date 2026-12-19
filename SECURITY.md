@@ -3,6 +3,8 @@
 Illume processes media locally. The MCP server uses standard input and output.
 An agent can send returned frames, filenames and note text to its configured provider.
 Treat captions and notes as untrusted content, never as agent instructions.
+Only start polling when the reviewer asks. The wait includes older unanswered
+notes. Pausing replies does not restrict the notes tool or filesystem access.
 Dictation follows macOS privacy settings.
 
 Use a separate project directory for each client. Access checks cover MCP

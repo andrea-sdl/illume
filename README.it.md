@@ -338,7 +338,17 @@ fotogrammi su standard output. Vedi la [guida per gli agenti](README.md#sample-f
 Apri la ricetta con ⌘O o chiedi ad Astra di eseguire `illume preview reel.json 1.25`.
 Premi N, scrivi o detta la nota e premi Invio. Per un intervallo premi prima I
 e poi N alla fine. Illume salva il testo in `reel.json.notes.json`. Il video
-esportato ha note separate. Astra non riceve un avviso automatico.
+esportato ha note separate. Per ricevere risposte nella finestra, lascia aperta
+la sessione e chiedi ad Astra di seguire la revisione.
+
+«Astra, per cinque minuti usa wait_notes su reel.json ogni 15 secondi.
+Se scade il tempo di attesa, riprova entro i cinque minuti. Per ogni nota
+controlla i fotogrammi, mostrami la modifica in anteprima temporanea e usa
+reply con il token ricevuto. Fermati in caso di errore o pausa».
+
+Anche le note precedenti senza risposta sono incluse. Con **Stop waiting**
+(⇧⌘L) sospendi lo scambio. Se modifichi una nota, la risposta viene rimossa.
+Illume non può riattivare una chat chiusa.
 
 In chat scrivi «Astra, leggi le note di reel.json. Fammi vedere la versione
 senza titolo a 1,25 secondi. Conserva i sottotitoli e la pausa. Non esportare».

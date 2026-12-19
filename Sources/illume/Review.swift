@@ -19,6 +19,10 @@ struct Note: Codable, Identifiable {
     let sourceTime: Double
     let sourceEnd: Double?
     let text: String
+    var revision: UUID?
+    var reply: String?
+
+    var token: UUID { revision ?? id }
 }
 
 struct ReviewFile: Codable {
@@ -56,6 +60,9 @@ final class Session: ObservableObject {
     @Published var editing: UUID?
     @Published var message = ""
     @Published var running = false
+    @Published var agentWaiting = false
+    @Published var agentStopped = false
+    private var expiry: Task<Void, Never>?
     @Published var duration = 0.0
     var port: CFMessagePort?
     var watcher: Task<Void, Never>?
@@ -201,6 +208,11 @@ final class Session: ObservableObject {
                 previewError = nil
                 revision = 0
             }
+            if movie != url {
+                agentWaiting = false
+                agentStopped = false
+                expiry?.cancel()
+            }
             movie = url
             snapshot = data
             notes = saved
@@ -266,21 +278,55 @@ final class Session: ObservableObject {
         let start = min(anchor ?? point, point)
         let end = anchor.map { max($0, point) }
         let note = Note(id: editing ?? UUID(), time: start, end: end,
-                        sourceTime: originalTime(start), sourceEnd: end.map(originalTime), text: text)
+                        sourceTime: originalTime(start), sourceEnd: end.map(originalTime), text: text, revision: UUID())
         let updated = (notes.filter { $0.id != note.id } + [note]).sorted { $0.time < $1.time }
         do {
-            if FileManager.default.fileExists(atPath: url.path) {
-                guard try Data(contentsOf: url) == snapshot else {
-                    message = "Notes changed on disk. Copy your draft and reopen the movie."; return
-                }
-            }
-            let bytes = try encoded(updated)
-            try bytes.write(to: url, options: .atomic)
-            snapshot = bytes
-            notes = updated
-            message = "Saved locally"
+            try persist(updated, at: url)
+            message = agentWaiting ? "Saved. Waiting for the agent’s reply." : "Saved locally"
             finish()
-        } catch { message = error.localizedDescription }
+        } catch { message = String(describing: error) }
+    }
+
+    private func persist(_ updated: [Note], at url: URL) throws {
+        if FileManager.default.fileExists(atPath: url.path) {
+            guard try Data(contentsOf: url) == snapshot else {
+                throw Failure("Notes changed on disk. Copy your draft and reopen the review.")
+            }
+        } else if snapshot != nil {
+            throw Failure("The notes file was removed. Reopen the review.")
+        }
+        let bytes = try encoded(updated)
+        try bytes.write(to: url, options: .atomic)
+        snapshot = bytes
+        notes = updated
+    }
+
+    func pendingNote() throws -> Note? {
+        guard !agentStopped else { throw Failure("Feedback paused by reviewer. Stop waiting.") }
+        if let note = notes.first(where: { $0.reply == nil && $0.id != editing }) {
+            agentWaiting = false
+            return note
+        }
+        agentWaiting = true
+        expiry?.cancel()
+        expiry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { self?.agentWaiting = false }
+        }
+        return nil
+    }
+
+    func receiveReply(token: UUID, text: String) throws {
+        let response = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !agentStopped, let url = sidecar, !response.isEmpty, response.utf8.count <= 4096,
+              let index = notes.firstIndex(where: { $0.token == token }),
+              notes[index].id != editing, notes[index].reply == nil else {
+            throw Failure("Reply unavailable. Check the note revision, reply length and review state.")
+        }
+        var updated = notes
+        updated[index].reply = response
+        try persist(updated, at: url)
+        message = "Agent replied at " + stamp(updated[index].time)
     }
 
     func copy() {
@@ -352,11 +398,11 @@ private struct ReviewButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
+            HStack(spacing: compact ? 9 : 11) {
                 Image(systemName: icon)
-                if !compact { Text(title).fontWeight(.medium) }
+                if !compact { Text(title).fontWeight(.medium).frame(minWidth: key == .space ? 43 : nil) }
                 Keycap(keys)
-            }.fixedSize().padding(.horizontal, 2).frame(minHeight: 24)
+            }.fixedSize().padding(.horizontal, compact ? 4 : 7).frame(minHeight: 28)
         }
         .keyboardShortcut(key, modifiers: modifiers)
         .accessibilityLabel(title).help(title + "  " + keys)
@@ -417,7 +463,7 @@ struct ReviewWindow: View {
         .preferredColorScheme(.dark)
         .toolbar { header }
         .toolbarBackground(.hidden, for: .windowToolbar)
-        .frame(minWidth: showsFeedback ? 1110 : 780, minHeight: 560)
+        .frame(minWidth: showsFeedback ? 1190 : 860, minHeight: 560)
         .onAppear {
             if session.port == nil { session.listen() }
         }
@@ -544,6 +590,13 @@ struct ReviewWindow: View {
         }
     }
 
+    private var feedbackStatus: String {
+        if session.agentStopped { return "Agent replies paused for this review." }
+        if session.agentWaiting { return "Agent listening. Save a note to share it." }
+        if !session.message.isEmpty { return session.message }
+        return "Ask your agent to wait for notes, or copy them into chat."
+    }
+
     private var feedback: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 8) {
@@ -593,7 +646,15 @@ struct ReviewWindow: View {
                     }
                 }.disabled(session.point != nil).padding(2)
             }
-            Text(session.message.isEmpty ? "Notes save locally. Ask your agent to read them, or paste them into chat." : session.message)
+            if session.agentWaiting || session.agentStopped {
+                ReviewButton(title: session.agentStopped ? "Allow agent" : "Stop waiting",
+                             icon: session.agentStopped ? "play" : "stop", keys: "⇧⌘L", key: "l", modifiers: [.shift, .command]) {
+                    session.agentStopped.toggle()
+                    session.agentWaiting = false
+                    session.message = ""
+                }
+            }
+            Text(feedbackStatus)
                 .textSelection(.enabled).lineLimit(4).help(session.message)
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             ReviewButton(title: "Copy for AI", icon: "doc.on.doc", keys: "⇧⌘C", key: "c", modifiers: [.command, .shift]) {
@@ -629,6 +690,11 @@ struct ReviewWindow: View {
                     .disabled(session.anchor != nil)
             }
             Text(note.text).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+            if let reply = note.reply {
+                Divider()
+                Label("Agent", systemImage: "sparkles").font(.callout.bold()).foregroundStyle(accent)
+                Text(reply).lineSpacing(3).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
         }.padding(13).frame(maxWidth: .infinity, alignment: .leading)
             .background(active ? accent.opacity(0.1) : Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
             .overlay(RoundedRectangle(cornerRadius: 14).stroke(active ? accent.opacity(0.45) : .clear))

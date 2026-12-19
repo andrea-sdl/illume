@@ -2,7 +2,7 @@ import AppKit
 import LumeKit
 
 @main struct CLI {
-    static let version = "0.2.2"
+    static let version = "0.3.0"
 
     @MainActor static func main() async {
         let args = CommandLine.arguments
@@ -45,7 +45,7 @@ import LumeKit
                     }
                 }
                 return
-            case "preview", "review", "status", "play", "pause", "seek", "notes":
+            case "wait_notes", "reply", "preview", "review", "status", "play", "pause", "seek", "notes":
                 print(try await review(Array(args.dropFirst())))
                 return
             case "--help", "-h", nil:
@@ -55,6 +55,8 @@ import LumeKit
                 \(command) stream recipe.json seconds count step [editJSON]  (JSON lines with JPEG frames)
                 \(command) review [movie.mov] [seconds]
                 \(command) status | play | pause | seek seconds | notes movie.mov
+                \(command) wait_notes movie-or-recipe [seconds]
+                \(command) reply movie-or-recipe token "response"
                 \(command) project.json output.mov|output.m4a
                 \(command) voices movie.mov centered.wav
                 \(command) pauses movie.mov recipe.json [thresholdDB minimumSeconds retainedSeconds]

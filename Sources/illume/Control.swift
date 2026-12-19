@@ -9,6 +9,8 @@ private struct Command: Codable {
     var seconds: Double?
     var roots: [String]?
     var edit: String?
+    var token: UUID?
+    var response: String?
 }
 
 private struct State: Codable {
@@ -21,6 +23,9 @@ private struct State: Codable {
     var revision: Int?
     var previewError: String?
     var error: String?
+    var pending: Note?
+    var token: UUID?
+    var accepted: Bool?
 }
 
 extension Session {
@@ -47,6 +52,9 @@ extension Session {
                 let allowed = try MediaScope(paths: paths)
                 if let target = command.movie {
                     try allowed.validate(target)
+                    if ["wait_notes", "reply"].contains(command.action) {
+                        try allowed.validate(target.appendingPathExtension("notes.json"), sidecar: true)
+                    }
                 } else if command.action == "status", let previewURL, revision == 0 {
                     try allowed.validate(previewURL)
                     return State(preview: previewURL.path, revision: 0, previewError: previewError)
@@ -55,6 +63,23 @@ extension Session {
                     if let previewURL { try allowed.validate(previewURL) }
                 }
             } catch { return State(error: "Movie outside configured media roots") }
+        }
+        if command.action == "wait_notes" || command.action == "reply" {
+            guard let url = command.movie, movie?.standardizedFileURL == url,
+                  previewURL == nil || previewURL == movie else {
+                return State(error: "Open the requested movie or recipe in Review first")
+            }
+            do {
+                if command.action == "wait_notes" {
+                    let note = try pendingNote()
+                    return State(pending: note, token: note?.token)
+                }
+                guard let token = command.token, let response = command.response else {
+                    return State(error: "Expected token and response")
+                }
+                try receiveReply(token: token, text: response)
+                return State(accepted: true)
+            } catch { return State(error: String(describing: error)) }
         }
         if command.action != "status" && point != nil { return State(error: "Finish the open note first") }
         if ["review", "preview"].contains(command.action), command.movie != nil, anchor != nil {
@@ -99,7 +124,22 @@ extension Session {
 
 func review(_ args: [String], scope: MediaScope? = nil) async throws -> String {
     var command = Command(action: args[0], roots: scope?.roots.map(\.path))
+    var timeout = 0.0
     switch args[0] {
+    case "wait_notes", "reply":
+        if args[0] == "reply" {
+            guard args.count == 4, let token = UUID(uuidString: args[2]), args[3].utf8.count <= 4096
+            else { throw Failure("Expected movie, token and reply up to 4096 bytes") }
+            command.token = token
+            command.response = args[3]
+        } else {
+            guard (2...3).contains(args.count), let seconds = Double(args.count == 3 ? args[2] : "15"),
+                  (0...30).contains(seconds) else { throw Failure("Expected movie and timeout from 0 to 30 seconds") }
+            timeout = seconds
+        }
+        let url = URL(fileURLWithPath: args[1]).standardizedFileURL
+        try scope?.validate(url)
+        command.movie = url
     case "preview":
         guard (2...4).contains(args.count) else { throw Failure("Expected recipe and optional seconds") }
         let url = URL(fileURLWithPath: args[1]).standardizedFileURL
@@ -161,14 +201,24 @@ func review(_ args: [String], scope: MediaScope? = nil) async throws -> String {
         }
     }
     guard let remote else { throw Failure("No review window. Run illume review first.") }
-    var reply: Unmanaged<CFData>?
-    let data = try JSONEncoder().encode(command)
-    let code = CFMessagePortSendRequest(remote, 0, data as CFData, 2, 5, CFRunLoopMode.defaultMode.rawValue, &reply)
-    guard code == kCFMessagePortSuccess, let bytes = reply?.takeRetainedValue() else {
-        throw Failure("Review window did not respond")
-    }
-    let state = try JSONDecoder().decode(State.self, from: bytes as Data)
-    if let error = state.error { throw Failure(error) }
+    let request = try JSONEncoder().encode(command)
+    let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
+    var bytes = Data()
+    repeat {
+        try Task.checkCancellation()
+        var reply: Unmanaged<CFData>?
+        let code = CFMessagePortSendRequest(remote, 0, request as CFData, 2, 5, CFRunLoopMode.defaultMode.rawValue, &reply)
+        guard code == kCFMessagePortSuccess, let result = reply?.takeRetainedValue() else {
+            throw Failure("Review window did not respond")
+        }
+        bytes = result as Data
+        let state = try JSONDecoder().decode(State.self, from: bytes)
+        if let error = state.error { throw Failure(error) }
+        if command.action != "wait_notes" { break }
+        if state.pending != nil { break }
+        if ContinuousClock.now >= deadline { return #"{"timeout":true}"# }
+        try await Task.sleep(for: .milliseconds(400))
+    } while true
     if command.action == "preview" {
         for _ in 0..<100 {
             try await Task.sleep(for: .milliseconds(50))

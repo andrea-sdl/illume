@@ -101,6 +101,19 @@ def integration(movie):
         tool("frame", fail=True, recipe=str(recipe), seconds=1, edit={"layer": dict(layer, file="../outside")})
         state = json.loads(tool("preview", recipe=str(recipe), seconds=1))
         assert state["revision"] == 1 and state["notes"] == 2
+        target = str(recipe)
+        tool("wait_notes", fail=True, movie=str(movie), seconds=0)
+        tool("wait_notes", fail=True, movie=target, seconds=31)
+        for note in notes["notes"]:
+            pending = json.loads(tool("wait_notes", movie=target, seconds=0))
+            assert pending["pending"] == note
+            answer = dict(movie=target, token=pending["token"], text="Reviewed " + note["id"])
+            assert json.loads(tool("reply", **answer))["accepted"]
+            tool("reply", fail=True, **answer)
+        saved = json.loads(tool("notes", movie=target))["notes"]
+        assert [n["reply"] for n in saved] == ["Reviewed " + n["id"] for n in notes["notes"]]
+        assert json.loads(tool("wait_notes", movie=target, seconds=0.5)) == {"timeout": True}
+
         def wait_until(predicate):
             for _ in range(60):
                 state = json.loads(tool("status"))
@@ -136,7 +149,7 @@ try:
     send({"method": "notifications/initialized"})
     assert rpc("ping")["result"] == {}
     assert {t["name"] for t in rpc("tools/list")["result"]["tools"]} == {
-        "review", "play", "pause", "status", "seek", "notes", "pauses", "render", "voices", "frame", "preview"}
+        "review", "play", "pause", "status", "seek", "notes", "reply", "wait_notes", "pauses", "render", "voices", "frame", "preview"}
     assert rpc("tools/call", name="invalid")["error"]["code"] == -32602
     tool("seek", fail=True, seconds=True)
     tool("seek", fail=True, seconds=-1)

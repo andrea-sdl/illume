@@ -1,5 +1,11 @@
 # Release history
 
+## 0.3.0
+
+- Active agents can wait for notes and reply inside Review through the CLI or MCP.
+  Editing a note invalidates pending replies.
+- Give button labels and shortcuts more room. Keep Play and Pause the same width.
+
 ## 0.2.2
 
 - Combine the title and controls in a dark review window with a single playback bar.
