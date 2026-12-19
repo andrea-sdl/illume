@@ -2,7 +2,7 @@ import AppKit
 import LumeKit
 
 @main struct CLI {
-    static let version = "0.3.1"
+    static let version = "0.3.2"
 
     @MainActor static func main() async {
         let args = CommandLine.arguments

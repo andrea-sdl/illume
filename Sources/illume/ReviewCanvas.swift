@@ -30,7 +30,7 @@ struct NoteStroke: Codable, Equatable {
 
 struct ReviewCanvas: View {
     @ObservedObject var session: Session
-    @GestureState private var drawing = NoteStroke()
+    @State private var drawing = NoteStroke()
 
     var body: some View {
         GeometryReader { geometry in
@@ -39,18 +39,19 @@ struct ReviewCanvas: View {
             if session.point != nil {
                 Color.clear.contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance: 1)
-                        .updating($drawing) { value, state, _ in
+                        .onChanged { value in
                             guard video.contains(value.startLocation) else { return }
-                            if state.points.isEmpty { state.append(value.startLocation, in: video) }
-                            state.append(value.location, in: video)
+                            if drawing.points.isEmpty { drawing.append(value.startLocation, in: video) }
+                            drawing.append(value.location, in: video)
                         }
                         .onEnded { value in
+                            defer { drawing = NoteStroke() }
                             guard video.contains(value.startLocation) else { return }
-                            var stroke = drawing
-                            if stroke.points.isEmpty { stroke.append(value.startLocation, in: video) }
-                            stroke.append(value.location, in: video)
-                            if stroke.points.count > 1 { session.strokes.append(stroke) }
+                            if drawing.points.isEmpty { drawing.append(value.startLocation, in: video) }
+                            drawing.append(value.location, in: video)
+                            if drawing.points.count > 1 { session.strokes.append(drawing) }
                         })
+                    .onDisappear { drawing = NoteStroke() }
                 marks(session.strokes, in: video)
                 marks([drawing], in: video)
             } else {

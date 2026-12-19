@@ -1,5 +1,9 @@
 # Release history
 
+## 0.3.2
+
+- Preserve intermediate points when a freehand drag ends.
+
 ## 0.3.1
 
 - Click the picture to pause or resume playback.
