@@ -91,6 +91,27 @@ nothing. Your chat provider can receive whatever you paste or your agent reads.
    agent needs file editing access. Illume's MCP preview changes only
    memory. The agent should verify the saved draft, then export when asked.
 
+### Review shortcuts
+
+| Action | Keys |
+| --- | --- |
+| Open a movie or recipe | ⌘O |
+| Play or pause | Space |
+| Step one frame | ← or → |
+| Mute or unmute | M |
+| Mark or clear the start of a range | I |
+| Add a note or end a range | N |
+| Save or cancel the note | Return or Esc |
+| Show or hide feedback | ⌥⌘F |
+| Jump to one of the first nine notes | 1–9 |
+| Edit one of those notes | ⌥1–⌥9 |
+| Activate a focused control for a later note or pause | Return |
+| Reveal the notes file in Finder | ⇧⌘R |
+| Copy feedback for an agent | ⇧⌘C |
+
+The numbers follow chronological order. Open the feedback panel to use
+its shortcuts. Mint dots mark points and bars mark ranges on the timeline.
+
 ### What Astra reads and changes
 
 Use the [five-second example](Examples/TalkingHead/README.md#try-a-feedback-round)

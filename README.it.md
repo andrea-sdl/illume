@@ -345,3 +345,9 @@ senza titolo a 1,25 secondi. Conserva i sottotitoli e la pausa. Non esportare».
 Astra può leggere le note con `illume notes reel.json` o tramite MCP. Se non
 ha accesso ai file, usa **Copy for AI** e incolla il testo in chat.
 [Prova l’esempio](Examples/TalkingHead/README.md#try-a-feedback-round).
+
+I pulsanti mostrano le scorciatoie. Usa Spazio per la riproduzione, ← e →
+per un fotogramma alla volta e M per l’audio. Apri il pannello con ⌥⌘F.
+I tasti da 1 a 9 portano alle prime nove note in ordine di tempo. Aggiungi
+⌥ per modificarle. Usa ⇧⌘R per mostrare il file nel Finder e ⇧⌘C per copiare
+le note. Sulla linea del tempo i punti indicano le note e le barre gli intervalli.

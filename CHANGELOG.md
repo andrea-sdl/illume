@@ -1,5 +1,11 @@
 # Release history
 
+## 0.2.2
+
+- Combine the title and controls in a dark review window with a single playback bar.
+- Show shortcuts on the controls and mark notes and ranges on the timeline.
+- Use number keys to jump to feedback and Option with a number to edit it.
+
 ## 0.2.1
 
 - Open movies and recipes from the native toolbar and toggle the feedback panel.

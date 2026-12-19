@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import Combine
 import LumeKit
 import UniformTypeIdentifiers
 
@@ -36,8 +37,7 @@ struct PlayerSurface: NSViewRepresentable {
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
         view.player = player
-        view.controlsStyle = .inline
-        view.showsFrameSteppingButtons = true
+        view.controlsStyle = .none
         return view
     }
     func updateNSView(_ view: AVPlayerView, context: Context) {}
@@ -56,12 +56,14 @@ final class Session: ObservableObject {
     @Published var editing: UUID?
     @Published var message = ""
     @Published var running = false
+    @Published var duration = 0.0
     var port: CFMessagePort?
     var watcher: Task<Void, Never>?
     var previewURL: URL?
     @Published var revision = 0
     var previewError: String?
     private var resume = false
+    private var durationObservation: AnyCancellable?
     private var token: Any?
     private var snapshot: Data?
     private var source: URL?
@@ -79,6 +81,16 @@ final class Session: ObservableObject {
     }
 
     init() {
+        durationObservation = player.publisher(for: \.currentItem)
+            .map { item -> AnyPublisher<CMTime, Never> in
+                guard let item else { return Just(.zero).eraseToAnyPublisher() }
+                return item.publisher(for: \.duration).eraseToAnyPublisher()
+            }
+            .switchToLatest()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] value in
+                self?.duration = value.seconds.isFinite ? max(0, value.seconds) : 0
+            }
         token = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 15), queue: .main) {
             [weak self] _ in
             MainActor.assumeIsolated {
@@ -315,14 +327,53 @@ private struct NoteField: NSViewRepresentable {
     func updateNSView(_ field: NSTextField, context: Context) {}
 }
 
-private extension View {
-    @ViewBuilder func reviewControl(prominent: Bool = false) -> some View {
+private struct Keycap: View {
+    let keys: String
+    init(_ keys: String) { self.keys = keys }
+    var body: some View {
+        Text(keys)
+            .font(.system(size: 11, weight: .semibold, design: .rounded))
+            .padding(.horizontal, 5).frame(minWidth: 20, minHeight: 19)
+            .background(.primary.opacity(0.09), in: RoundedRectangle(cornerRadius: 5))
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(.primary.opacity(0.14)))
+            .fixedSize().accessibilityHidden(true)
+    }
+}
+
+private struct ReviewButton: View {
+    let title: String
+    let icon: String
+    let keys: String
+    let key: KeyEquivalent
+    var modifiers: EventModifiers = []
+    var prominent = false
+    var compact = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                if !compact { Text(title).fontWeight(.medium) }
+                Keycap(keys)
+            }.fixedSize().padding(.horizontal, 2).frame(minHeight: 24)
+        }
+        .keyboardShortcut(key, modifiers: modifiers)
+        .accessibilityLabel(title).help(title + "  " + keys)
+        .buttonBorderShape(.capsule)
+        .modifier(ReviewStyle(prominent: prominent))
+    }
+}
+
+private struct ReviewStyle: ViewModifier {
+    let prominent: Bool
+    @ViewBuilder func body(content: Content) -> some View {
         if #available(macOS 26, *) {
-            if prominent { buttonStyle(.glassProminent) }
-            else { buttonStyle(.glass) }
+            if prominent { content.buttonStyle(.glass).tint(.mint) }
+            else { content.buttonStyle(.glass) }
         } else {
-            if prominent { buttonStyle(.borderedProminent) }
-            else { buttonStyle(.bordered) }
+            if prominent { content.buttonStyle(.borderedProminent) }
+            else { content.buttonStyle(.bordered) }
         }
     }
 }
@@ -330,136 +381,196 @@ private extension View {
 struct ReviewWindow: View {
     @StateObject private var session = Session()
     @State private var showsFeedback = true
+    @State private var muted = false
+    @State private var volume = 1.0
+    @State private var scrub: Double?
+    @State private var resume = false
+    @State private var dragging = false
+    private let accent = Color.mint
 
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 14) {
             VStack(spacing: 14) {
                 ZStack {
                     Color.black
                     if session.movie != nil {
-                        PlayerSurface(player: session.player)
-                            .allowsHitTesting(session.point == nil)
+                        PlayerSurface(player: session.player).allowsHitTesting(false)
+                            .accessibilityLabel("Video preview")
                     } else {
-                        ContentUnavailableView {
-                            Label("Open a movie or recipe", systemImage: "film.stack")
-                        } description: {
-                            Text("Review an export or preview a live edit.")
-                        } actions: {
-                            Button("Open…") { session.choose() }.reviewControl(prominent: true)
-                        }.environment(\.colorScheme, .dark)
+                        ContentUnavailableView("Open a movie or recipe", systemImage: "film.stack",
+                            description: Text("Use Open or press ⌘O to start a review."))
                     }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 16))
+                }.clipShape(RoundedRectangle(cornerRadius: 18))
+                timeline
                 controls
                 if !showsFeedback && !session.message.isEmpty {
                     Text(session.message).font(.callout).textSelection(.enabled)
                 }
             }
-            .padding(16)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if showsFeedback {
-                Divider()
-                feedback
-            }
+            .padding(.bottom, 4)
+            if showsFeedback { feedback }
         }
-        .frame(minWidth: 930, minHeight: 540)
-        .onAppear { if session.port == nil { session.listen() } }
+        .padding(.horizontal, 16).padding(.bottom, 16).padding(.top, 8)
+        .background(LinearGradient(colors: [Color(red: 0.105, green: 0.13, blue: 0.16),
+            Color(red: 0.045, green: 0.055, blue: 0.072)], startPoint: .topLeading, endPoint: .bottomTrailing)
+            .ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .toolbar { header }
+        .toolbarBackground(.hidden, for: .windowToolbar)
+        .frame(minWidth: showsFeedback ? 1110 : 780, minHeight: 560)
+        .onAppear {
+            if session.port == nil { session.listen() }
+        }
         .navigationTitle(session.movie?.lastPathComponent ?? "Illume Review")
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Button("Open movie or recipe", systemImage: "folder") { session.choose() }
-                    .keyboardShortcut("o")
-                    .disabled(session.point != nil || session.anchor != nil)
-                    .help("Open a movie or Illume recipe (⌘O)")
-                    .contextMenu {
-                        ForEach(session.files, id: \.self) { url in
-                            Button(url.lastPathComponent) { session.open(url) }
-                        }
-                    }
+    }
+
+    @ToolbarContentBuilder private var header: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            ReviewButton(title: "Open", icon: "folder", keys: "⌘O", key: "o", modifiers: .command) {
+                session.choose()
             }
-            if session.revision > 0 {
-                ToolbarItem(placement: .primaryAction) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "waveform").foregroundStyle(.green)
-                        Text("Live · \(session.revision)").monospacedDigit()
-                    }.help("Preview revision. Save the recipe to refresh.")
+            .disabled(session.point != nil || session.anchor != nil)
+            .contextMenu {
+                ForEach(session.files, id: \.self) { url in
+                    Button(url.lastPathComponent) { session.open(url) }
                 }
             }
-            ToolbarItem(placement: .primaryAction) {
-                Toggle("Feedback", systemImage: "sidebar.right", isOn: $showsFeedback)
-                    .keyboardShortcut("f", modifiers: [.command, .option])
-                    .help("Show or hide feedback")
+        }
+        ToolbarItem(placement: .principal) {
+            HStack(spacing: 12) {
+                Text(session.movie?.lastPathComponent ?? "Illume Review")
+                    .font(.headline).lineLimit(1).truncationMode(.middle)
+                if session.revision > 0 {
+                    Label("Live · \(session.revision)", systemImage: "waveform")
+                        .labelStyle(.titleAndIcon).fixedSize()
+                        .font(.callout.weight(.semibold)).foregroundStyle(.mint)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(.mint.opacity(0.13), in: Capsule())
+                        .help("Live preview revision")
+                }
+            }
+        }
+        if #available(macOS 26, *) {
+            ToolbarSpacer(.flexible, placement: .primaryAction)
+        }
+        ToolbarItem(placement: .primaryAction) {
+            ReviewButton(title: showsFeedback ? "Hide feedback" : "Show feedback",
+                         icon: "sidebar.right", keys: "⌥⌘F", key: "f", modifiers: [.command, .option]) {
+                showsFeedback.toggle()
             }
         }
     }
 
-    private var controls: some View {
+    private var timeline: some View {
         HStack(spacing: 12) {
-            if let point = session.point {
-                Text(stamp(point)).monospacedDigit()
-                NoteField(session: session).frame(maxWidth: .infinity)
-                Button("Cancel") { session.finish() }.keyboardShortcut(.cancelAction).reviewControl()
-                Button("Save note") { session.save() }.keyboardShortcut(.defaultAction)
-                    .disabled(session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .reviewControl(prominent: true)
-            } else {
-                Button(session.running ? "Pause" : "Play", systemImage: session.running ? "pause.fill" : "play.fill") {
-                    if session.player.rate == 0 { session.player.play() } else { session.player.pause() }
-                }.keyboardShortcut(.space, modifiers: []).labelStyle(.iconOnly)
-                    .help("Play or pause (Space)").reviewControl()
-                Text(stamp(session.time)).font(.system(.title3, design: .monospaced))
-                Spacer()
-                Button(session.anchor.map { "Clear " + stamp($0) } ?? "Mark start", systemImage: "flag") {
-                    session.anchor = session.anchor == nil ? session.now : nil
-                }.keyboardShortcut("i", modifiers: []).help("Mark or clear the range start (I)").reviewControl()
-                Button(session.anchor == nil ? "Add note" : "End & note", systemImage: "square.and.pencil") {
-                    session.begin()
-                }.keyboardShortcut("n", modifiers: []).help("Pause and write feedback (N)")
-                    .reviewControl(prominent: true)
+            Text(stamp(scrub ?? session.time)).foregroundStyle(.mint)
+            Slider(value: Binding(get: { scrub ?? session.time }, set: { value in
+                if dragging { scrub = value }
+                else { session.seek(value) }
+            }),
+                   in: 0...max(session.duration, 0.01)) { editing in
+                dragging = editing
+                if editing {
+                    resume = session.player.rate != 0
+                    session.player.pause()
+                } else if let value = scrub {
+                    session.seek(value, play: resume)
+                    scrub = nil
+                }
             }
-        }.controlSize(.large).buttonBorderShape(.capsule).disabled(session.movie == nil)
+            .tint(.mint)
+            .accessibilityLabel("Playback position")
+            .overlay(alignment: .topLeading) {
+                GeometryReader { geo in
+                    let scale = max(0, geo.size.width - 16) / max(session.duration, 0.01)
+                    ForEach(session.notes) { note in
+                        Capsule().fill(.mint)
+                            .frame(width: max(5, ((note.end ?? note.time) - note.time) * scale), height: 4)
+                            .offset(x: 6 + min(note.time, session.duration) * scale)
+                    }
+                }.frame(height: 4).clipped().offset(y: -4).allowsHitTesting(false)
+            }
+            Text(session.duration > 0 ? stamp(session.duration) : "--:--.--").foregroundStyle(.secondary)
+        }.font(.system(.callout, design: .monospaced).weight(.medium))
+            .disabled(session.point != nil || session.duration <= 0)
+    }
+
+    private var controls: some View {
+        HStack(spacing: 8) {
+            if session.point != nil {
+                NoteField(session: session).frame(maxWidth: .infinity)
+                ReviewButton(title: "Cancel", icon: "xmark", keys: "Esc", key: .escape) { session.finish() }
+                ReviewButton(title: "Save note", icon: "checkmark", keys: "↩", key: .return, prominent: true) {
+                    session.save()
+                }.disabled(session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } else {
+                ReviewButton(title: session.running ? "Pause" : "Play",
+                             icon: session.running ? "pause.fill" : "play.fill", keys: "Space", key: .space) {
+                    if session.player.rate == 0 {
+                        if session.duration > 0 && session.now >= session.duration { session.seek(0, play: true) }
+                        else { session.player.play() }
+                    } else { session.player.pause() }
+                }
+                step(-1)
+                step(1)
+                ReviewButton(title: muted ? "Unmute" : "Mute", icon: muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                             keys: "M", key: "m", compact: true) {
+                    muted.toggle()
+                    session.player.isMuted = muted
+                }
+                Slider(value: $volume, in: 0...1).frame(minWidth: 44, idealWidth: 72, maxWidth: 90)
+                    .tint(.mint).accessibilityLabel("Volume").onChange(of: volume) {
+                        session.player.volume = Float(volume)
+                        session.player.isMuted = false
+                        muted = false
+                    }
+                Spacer(minLength: 0)
+                ReviewButton(title: session.anchor.map { "Clear " + stamp($0) } ?? "Mark start",
+                             icon: "flag", keys: "I", key: "i") {
+                    session.anchor = session.anchor == nil ? session.now : nil
+                }
+                ReviewButton(title: session.anchor == nil ? "Add note" : "End & note",
+                             icon: "square.and.pencil", keys: "N", key: "n", prominent: true) { session.begin() }
+            }
+        }.controlSize(.large).disabled(session.movie == nil)
+    }
+
+    private func step(_ count: Int) -> some View {
+        ReviewButton(title: count < 0 ? "Previous frame" : "Next frame",
+                     icon: count < 0 ? "backward.frame.fill" : "forward.frame.fill",
+                     keys: count < 0 ? "←" : "→", key: count < 0 ? .leftArrow : .rightArrow, compact: true) {
+            session.player.pause()
+            session.player.currentItem?.step(byCount: count)
+        }
     }
 
     private var feedback: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("Feedback").font(.title2.bold())
-                Text("\(session.notes.count)").monospacedDigit().foregroundStyle(.secondary)
+                Text("\(session.notes.count)").font(.callout.bold()).foregroundStyle(accent)
+                    .padding(.horizontal, 8).padding(.vertical, 3).background(accent.opacity(0.1), in: Capsule())
                 Spacer()
                 if let url = session.sidecar, !session.notes.isEmpty {
-                    Button("Reveal notes in Finder", systemImage: "folder") {
+                    ReviewButton(title: "Reveal notes in Finder", icon: "folder", keys: "⇧⌘R",
+                                 key: "r", modifiers: [.command, .shift], compact: true) {
                         NSWorkspace.shared.activateFileViewerSelecting([url])
-                    }.labelStyle(.iconOnly).buttonStyle(.borderless).help("Reveal notes in Finder")
+                    }
                 }
             }
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 10) {
                     if session.notes.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Image(systemName: "text.bubble").font(.largeTitle).foregroundStyle(.tint)
+                        VStack(spacing: 12) {
+                            Image(systemName: "text.bubble").font(.system(size: 30)).foregroundStyle(accent)
+                                .frame(width: 64, height: 64).background(accent.opacity(0.1), in: Circle())
                             Text("Leave a note").font(.headline)
-                            Text("Press N to pause. Type or dictate your feedback, then press Return.")
-                            Text("For a range, press I at the start and N at the end.")
-                                .foregroundStyle(.secondary)
-                        }.lineSpacing(3).padding(.vertical, 16)
+                            Text("Press N to pause and type or dictate. Press Return to save.")
+                            Text("For a range, press I at the start and N at the end.").foregroundStyle(.secondary)
+                        }.multilineTextAlignment(.center).lineSpacing(3).padding(24).frame(maxWidth: .infinity)
                     }
-                    ForEach(session.notes) { note in
-                        HStack(alignment: .top, spacing: 10) {
-                            Button {
-                                session.seek(note.time)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(stamp(note.time) + (note.end.map { " – " + stamp($0) } ?? ""))
-                                        .font(.callout.weight(.semibold)).monospacedDigit().foregroundStyle(.tint)
-                                    Text(note.text).multilineTextAlignment(.leading).lineSpacing(2)
-                                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                            }.buttonStyle(.plain).help("Jump to note")
-                            Button("Edit note at " + stamp(note.time), systemImage: "pencil") {
-                                session.begin(note)
-                            }.labelStyle(.iconOnly).buttonStyle(.borderless).help("Edit note")
-                                .disabled(session.anchor != nil)
-                        }
-                        Divider()
+                    ForEach(Array(session.notes.enumerated()), id: \.element.id) { index, note in
+                        noteCard(note, index: index)
                     }
                     if !session.pauses.isEmpty {
                         Text("Pause review").font(.headline)
@@ -471,23 +582,69 @@ struct ReviewWindow: View {
                                     Image(systemName: "play.circle")
                                     Text(stamp(at)).monospacedDigit()
                                     Spacer()
-                                    Text(String(format: "−%.2f s", item.cutEnd - item.cutStart)).foregroundStyle(.secondary)
+                                    Text(String(format: "−%.2f s", item.cutEnd - item.cutStart))
+                                    Keycap("↩")
                                 }.contentShape(Rectangle())
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(.plain).focusable().onKeyPress(.return) {
+                                session.seek(at - 2, play: true)
+                                return .handled
+                            }
                         }
                     }
-                }.disabled(session.point != nil)
+                }.disabled(session.point != nil).padding(2)
             }
-            Divider()
-            Text(session.message.isEmpty ? "Notes save locally. Ask your agent to read them, or copy them into chat." : session.message)
+            Text(session.message.isEmpty ? "Notes save locally. Ask your agent to read them, or paste them into chat." : session.message)
                 .textSelection(.enabled).lineLimit(4).help(session.message)
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Button { session.copy() } label: {
-                Label("Copy for AI", systemImage: "doc.on.doc").frame(maxWidth: .infinity)
-            }.keyboardShortcut("c", modifiers: [.command, .shift])
-                .controlSize(.large).reviewControl().disabled(session.notes.isEmpty || session.point != nil)
+            ReviewButton(title: "Copy for AI", icon: "doc.on.doc", keys: "⇧⌘C", key: "c", modifiers: [.command, .shift]) {
+                session.copy()
+            }.controlSize(.large).disabled(session.notes.isEmpty || session.point != nil).frame(maxWidth: .infinity)
+        }.padding(18).frame(width: 320)
+            .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 22))
+            .overlay(RoundedRectangle(cornerRadius: 22).stroke(.primary.opacity(0.08)))
+    }
+
+    private func noteCard(_ note: Note, index: Int) -> some View {
+        let active = session.time >= note.time && session.time < (note.end ?? note.time + 0.5)
+        let number = String(index + 1)
+        let timestamp = stamp(note.time) + (note.end.map { " – " + stamp($0) } ?? "")
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button { session.seek(note.time) } label: {
+                    HStack(spacing: 6) {
+                        Text(timestamp).monospacedDigit().font(.callout.weight(.semibold)).foregroundStyle(accent)
+                        Keycap(index < 9 ? number : "↩")
+                    }
+                }.buttonStyle(.plain).help("Jump to note").noteShortcut(index: index, edit: false) {
+                    session.seek(note.time)
+                }
+                Spacer(minLength: 2)
+                Button { session.begin(note) } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "pencil")
+                        Keycap(index < 9 ? "⌥" + number : "↩")
+                    }
+                }.buttonStyle(.plain).accessibilityLabel("Edit note at " + timestamp).help("Edit note")
+                    .noteShortcut(index: index, edit: true) { session.begin(note) }
+                    .disabled(session.anchor != nil)
+            }
+            Text(note.text).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+        }.padding(13).frame(maxWidth: .infinity, alignment: .leading)
+            .background(active ? accent.opacity(0.1) : Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(active ? accent.opacity(0.45) : .clear))
+    }
+}
+
+private extension View {
+    @ViewBuilder func noteShortcut(index: Int, edit: Bool, action: @escaping () -> Void) -> some View {
+        if index < 9 {
+            keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: edit ? .option : [])
+        } else {
+            focusable().onKeyPress(.return) {
+                action()
+                return .handled
+            }
         }
-        .padding(20).frame(width: 300).background(.regularMaterial)
     }
 }
 
@@ -497,7 +654,7 @@ struct ReviewApp: App {
             ReviewWindow().onAppear { NSApp.activate(ignoringOtherApps: true) }
                 .onDisappear { NSApp.terminate(nil) }
         }
-        .windowToolbarStyle(.unified)
-        .defaultSize(width: 1240, height: 660)
+        .windowToolbarStyle(.unified(showsTitle: false))
+        .defaultSize(width: 1280, height: 710)
     }
 }
