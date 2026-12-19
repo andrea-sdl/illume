@@ -1,5 +1,11 @@
 # Release history
 
+## 0.2.1
+
+- Open movies and recipes from the native toolbar and toggle the feedback panel.
+- Follow the system appearance and use Liquid Glass controls on macOS 26.
+- Show how to share timed feedback with an agent using the CLI, MCP or the clipboard.
+
 ## 0.2.0
 
 - Preview recipes in the native player and reload saved edits at the current position.

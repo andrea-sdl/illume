@@ -81,6 +81,12 @@ def integration(movie):
         styles.write_text(json.dumps({"shade": {"kind": "gradient"}}))
         job = {"mode": "sdr", "clips": [{"file": "video.mov"}], "styles": styles.name}
         recipe.write_text(json.dumps(job))
+        example = Path(__file__).parent / "Examples" / "TalkingHead" / "feedback.json"
+        notes = json.loads(example.read_text())
+        notes["movie"] = notes["original"] = recipe.name
+        sidecar = recipe.with_suffix(".json.notes.json")
+        sidecar.write_text(json.dumps(notes))
+        assert json.loads(tool("notes", movie=str(recipe))) == notes
         def frame(**options):
             result = rpc("tools/call", name="frame", arguments=dict(recipe=str(recipe), seconds=1, **options))
             image = result["result"]["content"][0]
@@ -94,7 +100,7 @@ def integration(movie):
         tool("frame", fail=True, recipe=str(recipe), seconds=999999)
         tool("frame", fail=True, recipe=str(recipe), seconds=1, edit={"layer": dict(layer, file="../outside")})
         state = json.loads(tool("preview", recipe=str(recipe), seconds=1))
-        assert state["revision"] == 1
+        assert state["revision"] == 1 and state["notes"] == 2
         def wait_until(predicate):
             for _ in range(60):
                 state = json.loads(tool("status"))
@@ -117,7 +123,7 @@ def integration(movie):
         assert state["playing"] and state["seconds"] > 1, state
         tool("pause")
         assert frame() == original
-        assert sorted(f.name for f in root.iterdir()) == ["draft.json", "styles.json", "video.mov"]
+        assert sorted(f.name for f in root.iterdir()) == ["draft.json", "draft.json.notes.json", "styles.json", "video.mov"]
         tool("review", movie=str(movie), seconds=1)
     print("Live reload, temporary edits, agent frames and recovery passed")
 

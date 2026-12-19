@@ -332,3 +332,16 @@ per vedere le modifiche. Controlla `revision` e `previewError` con
 ricontrolla i tempi delle note. Per disattivare un livello anche nel video
 esportato usa `"enabled":false`. I comandi `frame` e `stream` inviano
 fotogrammi su standard output. Vedi la [guida per gli agenti](README.md#sample-frames-for-an-agent).
+
+## Come dare indicazioni ad Astra
+
+Apri la ricetta con ⌘O o chiedi ad Astra di eseguire `illume preview reel.json 1.25`.
+Premi N, scrivi o detta la nota e premi Invio. Per un intervallo premi prima I
+e poi N alla fine. Illume salva il testo in `reel.json.notes.json`. Il video
+esportato ha note separate. Astra non riceve un avviso automatico.
+
+In chat scrivi «Astra, leggi le note di reel.json. Fammi vedere la versione
+senza titolo a 1,25 secondi. Conserva i sottotitoli e la pausa. Non esportare».
+Astra può leggere le note con `illume notes reel.json` o tramite MCP. Se non
+ha accesso ai file, usa **Copy for AI** e incolla il testo in chat.
+[Prova l’esempio](Examples/TalkingHead/README.md#try-a-feedback-round).

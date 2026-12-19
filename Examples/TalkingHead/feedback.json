@@ -1,0 +1,21 @@
+{
+  "movie": "reel.json",
+  "original": "reel.json",
+  "units": "seconds",
+  "notes": [
+    {
+      "id": "DD7F1DE8-14E3-4E15-8E18-33087EE5F2CC",
+      "time": 1.25,
+      "sourceTime": 1.25,
+      "text": "Hide the First steps title. Keep the captions."
+    },
+    {
+      "id": "C3E559B1-A11E-4DC4-BFB6-7609FA48A9B2",
+      "time": 2.0,
+      "end": 3.5,
+      "sourceTime": 2.0,
+      "sourceEnd": 3.5,
+      "text": "Keep this pause. I want to see the reaction."
+    }
+  ]
+}

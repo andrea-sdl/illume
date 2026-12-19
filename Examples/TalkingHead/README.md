@@ -15,3 +15,24 @@ with reviewed speech times. Times are seconds on the final timeline.
   The gradient clears at 4.2 s. The video stays sharp. Render overlays after tone mapping.
   These examples use Illume's outline and system fonts. They approximate the older
   shadow and font metrics. They do not transcribe speech or apply stabilization.
+
+## Try a feedback round
+
+Use a fresh copy of this folder and a five-second or longer landscape
+`input.mov`. Start with the [example notes](feedback.json) or create your own
+with N and Return. The copy command preserves an existing notes file.
+
+```sh
+cp -n feedback.json reel.json.notes.json
+illume preview reel.json 1.25
+illume notes reel.json
+illume preview reel.json 1.25 '{"index":1,"remove":true}'
+illume preview reel.json 1.25
+```
+
+The first note asks to hide “First steps” while keeping the captions.
+The second protects the pause from 2.0 to 3.5 seconds. Compare the preview
+with and without the title. No video is exported. To keep the change,
+copy the recipe to a new name in this folder and add `"enabled":false` to
+the title layer. Preview the new recipe and check that the caption remains.
+Notes stay with the reviewed file. Use the original notes for comparison.

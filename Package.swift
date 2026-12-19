@@ -6,5 +6,5 @@ let package = Package(name: "Illume", platforms: [.macOS(.v14)], targets: [
     .executableTarget(name: "illume", dependencies: ["LumeKit"]),
     .executableTarget(name: "illume-focus"),
     .executableTarget(name: "illume-stabilize"),
-    .testTarget(name: "LumeTests", dependencies: ["LumeKit"])
+    .testTarget(name: "LumeTests", dependencies: ["LumeKit", "illume"])
 ])

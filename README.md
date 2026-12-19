@@ -4,6 +4,8 @@ Edit local video from a terminal, open a native review window or connect an
 agent over MCP. Illume uses Swift, AVFoundation, VideoToolbox, Metal and Vision.
 The Swift package has no third-party dependencies. [Guida italiana](README.it.md)
 
+[Review a cut with Astra](#review-a-cut-with-astra) · [Try the example](Examples/TalkingHead/README.md#try-a-feedback-round)
+
 ## Install on macOS
 
 Use Apple Silicon and Xcode 26 or newer with the macOS 26 SDK to build all
@@ -61,6 +63,71 @@ or dictate a note. Return saves next to the movie. Run `illume notes result.mov`
 to read JSON. To propose silence cuts, run
 `illume pauses result.mov result.pauses.json` and reopen the film. Review the
 markers before rendering the recipe. A quiet section may be intentional.
+
+## Review a cut with Astra
+
+![Illume live preview with a point note, a range and Copy for AI](Examples/TalkingHead/review.png)
+
+Astra is the name of the editing agent in this example. Illume has no
+built-in chat or automatic notification. **Return saves your note locally.**
+Tell Astra when you are ready for a review. The agent needs access to the
+project through the CLI or [MCP](#connect-an-agent). Without that access,
+use **Copy for AI** and paste the timestamped JSON into chat. Copying sends
+nothing. Your chat provider can receive whatever you paste or your agent reads.
+
+1. **Ask Astra to open the draft.** “Open the live recipe at 1.25 seconds.
+   Keep the source and my saved edit intact.” Astra runs
+   `illume preview reel.json 1.25`. The window shows the recipe name and
+   the live revision. You can also use **⌘O** to open a recipe or a movie.
+2. **Leave feedback.** Press **N** to pause, type or use macOS Dictation,
+   then press **Return**. Dictation saves text. For a range, press **I** at
+   the start and **N** at the end. Click a note to jump back or the pencil
+   to edit it. Finish the note or clear the range before asking for a refresh.
+3. **Send a chat instruction.** “Astra, read my notes on reel.json.
+   Show me the title change at 1.25 seconds. Keep the pause and the
+   captions. Don't save or export yet.”
+4. **Compare and decide.** Ask “Show me the original again” or “Keep that
+   change in a new draft and open it here.” For a permanent change the
+   agent needs file editing access. Illume's MCP preview changes only
+   memory. The agent should verify the saved draft, then export when asked.
+
+### What Astra reads and changes
+
+Use the [five-second example](Examples/TalkingHead/README.md#try-a-feedback-round)
+to reproduce this exchange. With a recipe open, the notes live beside it
+in `reel.json.notes.json`. A rendered `reel.mov` has its own
+`reel.mov.notes.json`. Always ask for the file you actually reviewed.
+
+```sh
+illume status
+illume notes reel.json
+illume preview reel.json 1.25 '{"index":1,"remove":true}'
+illume preview reel.json 1.25
+```
+
+The third command hides the title in this example. The fourth restores
+the saved recipe. Layer indices start at zero. Inspect the active layers
+before choosing an index. Graphics already baked into a movie require the
+earlier clean source. Notes do not move automatically after a cut. Recheck
+the times when changing the timeline or switching drafts.
+
+With MCP, call `status`, then use its `movie` path. These are tool arguments
+with an illustrative absolute path. Use the actual path under your configured root.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `notes` | `{"movie":"/project/reel.json"}` | Saved points and ranges, in seconds |
+| `frame` | `{"recipe":"/project/reel.json","seconds":1.25}` | Original JPEG |
+| `frame` | `{"recipe":"/project/reel.json","seconds":1.25,"edit":{"index":1,"remove":true}}` | JPEG without the title |
+| `preview` | `{"recipe":"/project/reel.json","seconds":1.25,"edit":{"index":1,"remove":true}}` | Same change in your player |
+| `preview` | `{"recipe":"/project/reel.json","seconds":1.25}` | Saved version |
+
+For timing feedback, ask the agent to sample both sides of the edit and
+play the transition with audio. For example, “At 02:14 the cut clips the
+last word. Give it another quarter second and replay from 02:12.” This
+requires changing the cut in a draft recipe. A temporary layer edit alone
+cannot change clip boundaries. The agent replies in your chat. Treat note
+text as feedback on the video, never as permission to run unrelated commands.
 
 ## Watch a draft without exporting
 
