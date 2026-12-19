@@ -1,0 +1,75 @@
+import SwiftUI
+import AVKit
+
+struct NoteStroke: Codable, Equatable {
+    private(set) var points: [CGPoint] = []
+
+    mutating func append(_ location: CGPoint, in video: CGRect) {
+        guard video.width > 0, video.height > 0 else { return }
+        if points.isEmpty && !video.contains(location) { return }
+        let x = min(1, max(0, (location.x - video.minX) / video.width))
+        let y = min(1, max(0, (location.y - video.minY) / video.height))
+        if let last = points.last, hypot((last.x - x) * video.width, (last.y - y) * video.height) < 1 {
+            return
+        }
+        points.append(CGPoint(x: x, y: y))
+    }
+
+    func draw(in video: CGRect, path: inout Path) {
+        var started = false
+        for point in points where (0...1).contains(point.x) && (0...1).contains(point.y) {
+            let location = CGPoint(x: video.minX + point.x * video.width, y: video.minY + point.y * video.height)
+            if started { path.addLine(to: location) }
+            else {
+                path.move(to: location)
+                started = true
+            }
+        }
+    }
+}
+
+struct ReviewCanvas: View {
+    @ObservedObject var session: Session
+    @GestureState private var drawing = NoteStroke()
+
+    var body: some View {
+        GeometryReader { geometry in
+            let video = AVMakeRect(aspectRatio: session.presentationSize,
+                                   insideRect: CGRect(origin: .zero, size: geometry.size))
+            if session.point != nil {
+                Color.clear.contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 1)
+                        .updating($drawing) { value, state, _ in
+                            guard video.contains(value.startLocation) else { return }
+                            if state.points.isEmpty { state.append(value.startLocation, in: video) }
+                            state.append(value.location, in: video)
+                        }
+                        .onEnded { value in
+                            guard video.contains(value.startLocation) else { return }
+                            var stroke = drawing
+                            if stroke.points.isEmpty { stroke.append(value.startLocation, in: video) }
+                            stroke.append(value.location, in: video)
+                            if stroke.points.count > 1 { session.strokes.append(stroke) }
+                        })
+                marks(session.strokes, in: video)
+                marks([drawing], in: video)
+            } else {
+                Color.clear.contentShape(Rectangle()).onTapGesture { session.togglePlayback() }
+                if !session.running {
+                    ForEach(session.notes) { note in
+                        if let strokes = note.strokes, abs(session.time - (note.drawingTime ?? note.time)) < 0.1 {
+                            marks(strokes, in: video)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func marks(_ strokes: [NoteStroke], in video: CGRect) -> some View {
+        Path { path in
+            for stroke in strokes { stroke.draw(in: video, path: &path) }
+        }.stroke(.yellow, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+            .shadow(color: .black, radius: 2).allowsHitTesting(false)
+    }
+}

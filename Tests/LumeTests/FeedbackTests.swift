@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 @testable import illume
 
 final class FeedbackTests: XCTestCase {
@@ -43,23 +44,53 @@ final class FeedbackTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let session = Session()
         session.movie = root.appendingPathComponent("draft.json")
+        XCTAssertEqual(session.agentStatus, "Agent idle")
         XCTAssertNil(try session.pendingNote())
+        XCTAssertEqual(session.agentStatus, "Agent listening")
         session.point = 1
+        let video = CGRect(x: 0, y: 50, width: 800, height: 450)
+        var stroke = NoteStroke()
+        stroke.append(CGPoint(x: 400, y: 275), in: video)
+        stroke.append(CGPoint(x: 200, y: 140), in: video)
+        session.strokes = [stroke]
         session.draft = "Hide title"
         session.save()
         let first = try XCTUnwrap(try session.pendingNote())
+        XCTAssertEqual(session.agentStatus, "Agent reviewing")
+        XCTAssertEqual(first.strokes, [stroke])
+        XCTAssertTrue(session.strokes.isEmpty)
         session.begin(first)
+        XCTAssertEqual(session.strokes, [stroke])
         XCTAssertThrowsError(try session.receiveReply(token: first.token, text: "Late"))
         session.draft = "Keep title"
         session.save()
         XCTAssertThrowsError(try session.receiveReply(token: first.token, text: "Stale"))
         let edited = try XCTUnwrap(try session.pendingNote())
         session.agentStopped = true
+        XCTAssertEqual(session.agentStatus, "Agent paused")
         XCTAssertThrowsError(try session.pendingNote())
         XCTAssertThrowsError(try session.receiveReply(token: edited.token, text: "Blocked"))
         session.agentStopped = false
         try session.receiveReply(token: edited.token, text: "Done")
         XCTAssertNil(try session.pendingNote())
         XCTAssertEqual(session.notes.first?.reply, "Done")
+    }
+
+    func testFreehandResizesWithPictureAndIgnoresLetterbox() throws {
+        let video = CGRect(x: 0, y: 50, width: 800, height: 450)
+        var stroke = NoteStroke()
+        stroke.append(.zero, in: video)
+        XCTAssertTrue(stroke.points.isEmpty)
+        stroke.append(CGPoint(x: 400, y: 275), in: video)
+        stroke.append(CGPoint(x: 400, y: 275), in: video)
+        stroke.append(CGPoint(x: 300, y: 275), in: video)
+        stroke.append(CGPoint(x: 200, y: 10), in: video)
+        let data = try JSONEncoder().encode(stroke)
+        let decoded = try JSONDecoder().decode(NoteStroke.self, from: data)
+        XCTAssertEqual(decoded.points.count, 3)
+        var path = Path()
+        decoded.draw(in: CGRect(x: 80, y: 0, width: 1600, height: 900), path: &path)
+        XCTAssertEqual(path.currentPoint, CGPoint(x: 480, y: 0))
+        XCTAssertEqual(path.boundingRect, CGRect(x: 480, y: 0, width: 400, height: 450))
     }
 }

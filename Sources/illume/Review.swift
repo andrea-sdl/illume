@@ -21,6 +21,8 @@ struct Note: Codable, Identifiable {
     let text: String
     var revision: UUID?
     var reply: String?
+    var strokes: [NoteStroke]?
+    var drawingTime: Double?
 
     var token: UUID { revision ?? id }
 }
@@ -60,6 +62,10 @@ final class Session: ObservableObject {
     @Published var editing: UUID?
     @Published var message = ""
     @Published var running = false
+    @Published var strokes = [NoteStroke]()
+    @Published var presentationSize = CGSize(width: 16, height: 9)
+    private var sizeObservation: AnyCancellable?
+    @Published var workingToken: UUID?
     @Published var agentWaiting = false
     @Published var agentStopped = false
     private var expiry: Task<Void, Never>?
@@ -88,6 +94,16 @@ final class Session: ObservableObject {
     }
 
     init() {
+        sizeObservation = player.publisher(for: \.currentItem)
+            .map { item -> AnyPublisher<CGSize, Never> in
+                guard let item else { return Just(.zero).eraseToAnyPublisher() }
+                return item.publisher(for: \.presentationSize).eraseToAnyPublisher()
+            }
+            .switchToLatest()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] size in
+                if size.width > 0 && size.height > 0 { self?.presentationSize = size }
+            }
         durationObservation = player.publisher(for: \.currentItem)
             .map { item -> AnyPublisher<CMTime, Never> in
                 guard let item else { return Just(.zero).eraseToAnyPublisher() }
@@ -210,6 +226,7 @@ final class Session: ObservableObject {
             }
             if movie != url {
                 agentWaiting = false
+                workingToken = nil
                 agentStopped = false
                 expiry?.cancel()
             }
@@ -239,6 +256,13 @@ final class Session: ObservableObject {
         if play { player.play() }
     }
 
+    func togglePlayback() {
+        guard point == nil else { return }
+        if player.rate != 0 { player.pause() }
+        else if duration > 0 && now >= duration { seek(0, play: true) }
+        else { player.play() }
+    }
+
     func begin(_ note: Note? = nil) {
         guard point == nil, movie != nil else { return }
         resume = player.rate != 0
@@ -249,7 +273,8 @@ final class Session: ObservableObject {
             anchor = note.end == nil ? nil : note.time
             point = note.end ?? note.time
             draft = note.text
-            seek(note.time)
+            strokes = note.strokes ?? []
+            seek(note.drawingTime ?? note.time)
         } else {
             point = position
             draft = ""
@@ -259,6 +284,7 @@ final class Session: ObservableObject {
 
     func finish() {
         point = nil
+        strokes = []
         editing = nil
         anchor = nil
         draft = ""
@@ -278,10 +304,15 @@ final class Session: ObservableObject {
         let start = min(anchor ?? point, point)
         let end = anchor.map { max($0, point) }
         let note = Note(id: editing ?? UUID(), time: start, end: end,
-                        sourceTime: originalTime(start), sourceEnd: end.map(originalTime), text: text, revision: UUID())
+                        sourceTime: originalTime(start), sourceEnd: end.map(originalTime), text: text, revision: UUID(),
+                        strokes: strokes.isEmpty ? nil : strokes,
+                        drawingTime: strokes.isEmpty ? nil : now)
         let updated = (notes.filter { $0.id != note.id } + [note]).sorted { $0.time < $1.time }
         do {
             try persist(updated, at: url)
+            if let workingToken, !updated.contains(where: { $0.token == workingToken }) {
+                self.workingToken = nil
+            }
             message = agentWaiting ? "Saved. Waiting for the agent’s reply." : "Saved locally"
             finish()
         } catch { message = String(describing: error) }
@@ -301,12 +332,26 @@ final class Session: ObservableObject {
         notes = updated
     }
 
+    var agentStatus: String {
+        if agentStopped { return "Agent paused" }
+        if workingToken != nil { return "Agent reviewing" }
+        if agentWaiting { return "Agent listening" }
+        return "Agent idle"
+    }
+
     func pendingNote() throws -> Note? {
         guard !agentStopped else { throw Failure("Feedback paused by reviewer. Stop waiting.") }
         if let note = notes.first(where: { $0.reply == nil && $0.id != editing }) {
             agentWaiting = false
+            workingToken = note.token
+            expiry?.cancel()
+            expiry = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(90))
+                if !Task.isCancelled { self?.workingToken = nil }
+            }
             return note
         }
+        workingToken = nil
         agentWaiting = true
         expiry?.cancel()
         expiry = Task { [weak self] in
@@ -326,6 +371,7 @@ final class Session: ObservableObject {
         var updated = notes
         updated[index].reply = response
         try persist(updated, at: url)
+        if workingToken == token { workingToken = nil }
         message = "Agent replied at " + stamp(updated[index].time)
     }
 
@@ -358,7 +404,7 @@ private struct NoteField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSTextField {
         let field = NSTextField(string: session.draft)
-        field.placeholderString = "Type or dictate feedback"
+        field.placeholderString = "Draw on the video, then type or dictate"
         field.font = .systemFont(ofSize: 15)
         field.bezelStyle = .roundedBezel
         field.usesSingleLineMode = true
@@ -442,6 +488,7 @@ struct ReviewWindow: View {
                     if session.movie != nil {
                         PlayerSurface(player: session.player).allowsHitTesting(false)
                             .accessibilityLabel("Video preview")
+                        ReviewCanvas(session: session)
                     } else {
                         ContentUnavailableView("Open a movie or recipe", systemImage: "film.stack",
                             description: Text("Use Open or press ⌘O to start a review."))
@@ -486,6 +533,7 @@ struct ReviewWindow: View {
             HStack(spacing: 12) {
                 Text(session.movie?.lastPathComponent ?? "Illume Review")
                     .font(.headline).lineLimit(1).truncationMode(.middle)
+                agentBadge
                 if session.revision > 0 {
                     Label("Live · \(session.revision)", systemImage: "waveform")
                         .labelStyle(.titleAndIcon).fixedSize()
@@ -505,6 +553,18 @@ struct ReviewWindow: View {
                 showsFeedback.toggle()
             }
         }
+    }
+
+    private var agentBadge: some View {
+        let color: Color = session.agentStopped ? .orange :
+            (session.workingToken != nil ? .yellow : (session.agentWaiting ? .mint : .secondary))
+        return HStack(spacing: 6) {
+            Circle().fill(color).frame(width: 8, height: 8)
+            Text(session.agentStatus).font(.callout.weight(.semibold))
+        }.foregroundStyle(color).fixedSize()
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(color.opacity(0.13), in: Capsule())
+            .accessibilityElement(children: .combine)
     }
 
     private var timeline: some View {
@@ -545,6 +605,12 @@ struct ReviewWindow: View {
         HStack(spacing: 8) {
             if session.point != nil {
                 NoteField(session: session).frame(maxWidth: .infinity)
+                if !session.strokes.isEmpty {
+                    ReviewButton(title: "Undo stroke", icon: "arrow.uturn.backward", keys: "⇧⌘U",
+                                 key: "u", modifiers: [.shift, .command]) {
+                        _ = session.strokes.popLast()
+                    }
+                }
                 ReviewButton(title: "Cancel", icon: "xmark", keys: "Esc", key: .escape) { session.finish() }
                 ReviewButton(title: "Save note", icon: "checkmark", keys: "↩", key: .return, prominent: true) {
                     session.save()
@@ -552,10 +618,7 @@ struct ReviewWindow: View {
             } else {
                 ReviewButton(title: session.running ? "Pause" : "Play",
                              icon: session.running ? "pause.fill" : "play.fill", keys: "Space", key: .space) {
-                    if session.player.rate == 0 {
-                        if session.duration > 0 && session.now >= session.duration { session.seek(0, play: true) }
-                        else { session.player.play() }
-                    } else { session.player.pause() }
+                    session.togglePlayback()
                 }
                 step(-1)
                 step(1)
@@ -646,10 +709,11 @@ struct ReviewWindow: View {
                     }
                 }.disabled(session.point != nil).padding(2)
             }
-            if session.agentWaiting || session.agentStopped {
+            if session.agentWaiting || session.agentStopped || session.workingToken != nil {
                 ReviewButton(title: session.agentStopped ? "Allow agent" : "Stop waiting",
                              icon: session.agentStopped ? "play" : "stop", keys: "⇧⌘L", key: "l", modifiers: [.shift, .command]) {
                     session.agentStopped.toggle()
+                    session.workingToken = nil
                     session.agentWaiting = false
                     session.message = ""
                 }
@@ -671,13 +735,13 @@ struct ReviewWindow: View {
         let timestamp = stamp(note.time) + (note.end.map { " – " + stamp($0) } ?? "")
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Button { session.seek(note.time) } label: {
+                Button { session.seek(note.drawingTime ?? note.time) } label: {
                     HStack(spacing: 6) {
                         Text(timestamp).monospacedDigit().font(.callout.weight(.semibold)).foregroundStyle(accent)
                         Keycap(index < 9 ? number : "↩")
                     }
                 }.buttonStyle(.plain).help("Jump to note").noteShortcut(index: index, edit: false) {
-                    session.seek(note.time)
+                    session.seek(note.drawingTime ?? note.time)
                 }
                 Spacer(minLength: 2)
                 Button { session.begin(note) } label: {
@@ -690,6 +754,15 @@ struct ReviewWindow: View {
                     .disabled(session.anchor != nil)
             }
             Text(note.text).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+            if let strokes = note.strokes, !strokes.isEmpty {
+                Label("Drawing · " + String(strokes.count) + (strokes.count == 1 ? " stroke" : " strokes"), systemImage: "pencil.tip")
+                    .font(.callout).foregroundStyle(.yellow)
+            }
+            if session.workingToken == note.token {
+                Label("Received · awaiting reply", systemImage: "sparkles").foregroundStyle(.yellow)
+            } else if note.reply == nil {
+                Text("Awaiting agent").font(.callout).foregroundStyle(.secondary)
+            }
             if let reply = note.reply {
                 Divider()
                 Label("Agent", systemImage: "sparkles").font(.callout.bold()).foregroundStyle(accent)

@@ -336,7 +336,13 @@ fotogrammi su standard output. Vedi la [guida per gli agenti](README.md#sample-f
 ## Come dare indicazioni ad Astra
 
 Apri la ricetta con ⌘O o chiedi ad Astra di eseguire `illume preview reel.json 1.25`.
-Premi N, scrivi o detta la nota e premi Invio. Per un intervallo premi prima I
+Fai clic sul video per mettere in pausa o riprendere. Premi N e trascina
+sul video per disegnare a mano libera. ⇧⌘U annulla l’ultimo tratto.
+Scrivi o detta la nota e premi Invio. Il disegno resta nella nota.
+**Agent listening** indica che l’agente è in ascolto. **Agent reviewing**
+indica che ha ricevuto la nota negli ultimi 90 secondi e non ha ancora risposto.
+**Agent paused** indica una pausa scelta da te. **Agent idle** indica che
+Illume non rileva attività recente. Per un intervallo premi prima I
 e poi N alla fine. Illume salva il testo in `reel.json.notes.json`. Il video
 esportato ha note separate. Per ricevere risposte nella finestra, lascia aperta
 la sessione e chiedi ad Astra di seguire la revisione.

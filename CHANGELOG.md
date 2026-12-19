@@ -1,5 +1,11 @@
 # Release history
 
+## 0.3.1
+
+- Click the picture to pause or resume playback.
+- Draw freehand on a paused frame while writing a note. Review keeps marks out of exports.
+- Show agent activity in the toolbar and delivery status on individual notes.
+
 ## 0.3.0
 
 - Active agents can wait for notes and reply inside Review through the CLI or MCP.

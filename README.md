@@ -83,6 +83,18 @@ Open the draft and ask once in your agent chat.
 > returned token to tell me what changed. Leave the recipe and source alone.
 > Stop on error or when I pause feedback.
 
+The toolbar shows **Agent listening** while polling, **Agent reviewing**
+for up to 90 seconds after a note is picked up, **Agent paused** after you
+stop the exchange, or **Agent idle** when no recent activity is visible.
+Reviewing confirms delivery. It cannot confirm what the model is doing.
+
+Click the video to pause or resume. In note mode, drag on the picture to
+draw arrows, circles or other freehand marks. Use **⇧⌘U** to undo a stroke.
+Add text and save. Jump to the note to see the drawing again. The drawing
+stays out of exports. Agents can sample the frame at `drawingTime` and read
+`strokes[].points` as [x, y] pairs from 0 to 1 relative to the picture's
+top left, excluding letterboxing.
+
 While **Agent listening** appears, press **N**, type or dictate, then press
 **Return**. The reply appears under your note. **Stop waiting** (⇧⌘L)
 pauses this exchange for the open review. It does not revoke file access.
@@ -126,6 +138,7 @@ chat. Copying alone sends nothing.
 | Mute or unmute | M |
 | Mark or clear the start of a range | I |
 | Add a note or end a range | N |
+| Undo the last stroke | ⇧⌘U |
 | Save or cancel the note | Return or Esc |
 | Show or hide feedback | ⌥⌘F |
 | Jump to one of the first nine notes | 1–9 |
