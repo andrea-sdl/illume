@@ -1,6 +1,6 @@
 # Release history
 
-## Unreleased
+## 0.6.0
 
 - Transparent ProRes 4444 overlays keep their transparency.
 - Point a layer at a HyperFrames or Remotion project. Illume renders it with that tool,
