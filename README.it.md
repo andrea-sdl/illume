@@ -337,7 +337,7 @@ per vedere le modifiche. Controlla `revision` e `previewError` con
 `illume status`. Premi N per annotare il punto. Dopo un cambio dei tagli
 ricontrolla i tempi delle note. Per disattivare un livello anche nel video
 esportato usa `"enabled":false`. I comandi `frame` e `stream` inviano
-fotogrammi su standard output. Vedi la [guida per gli agenti](README.md#sample-frames-for-an-agent).
+fotogrammi su standard output. Vedi la [guida per gli agenti](docs/review.md#sample-frames-for-an-agent).
 
 ## Come dare indicazioni al tuo agente
 
