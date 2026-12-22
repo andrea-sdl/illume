@@ -2,14 +2,9 @@ class Illume < Formula
   desc "Edit and review video locally with Swift and a stdio MCP server"
   homepage "https://github.com/andrea-sdl/illume"
   url "https://github.com/andrea-sdl/illume.git",
-      tag:      "v0.4.0",
-      revision: "c667ad317a0d97aa6c55cce88fd027fcb4604b17"
+      tag:      "v0.4.1",
+      revision: "3cce18e38ae9b3aaa3a56f570eb300547ee5343d"
   license "GPL-2.0-only"
-
-  bottle do
-    root_url "https://github.com/andrea-sdl/illume/releases/download/v0.4.0"
-    sha256 cellar: :any_skip_relocation, arm64_tahoe: "641800f1dba2f121f9314e3e5dffcf85d2336c1e821e4376a6738fc2081bbb71"
-  end
 
   depends_on xcode: ["26.0", :build]
   depends_on arch: :arm64
