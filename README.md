@@ -5,9 +5,9 @@ agent over MCP. It opens a native review window and renders with Swift,
 AVFoundation, VideoToolbox, Metal and Vision. The Swift package has no
 third-party dependencies. [Guida italiana](README.it.md)
 
-[![Watch the 51-second Illume demo](.github/demo.jpg)](https://github.com/andrea-sdl/illume/releases/download/v0.5.0/illume-demo.mp4)
+[![Watch the 58-second Illume demo](.github/demo.jpg)](https://github.com/andrea-sdl/illume/releases/download/v0.6.0/illume-demo.mp4)
 
-[Watch the demo](https://github.com/andrea-sdl/illume/releases/download/v0.5.0/illume-demo.mp4) (51 seconds, 5.8 MB, with sound)
+[Watch the demo](https://github.com/andrea-sdl/illume/releases/download/v0.6.0/illume-demo.mp4) (58 seconds, 6.5 MB, with sound)
 
 ## What you get
 
@@ -23,7 +23,7 @@ third-party dependencies. [Guida italiana](README.it.md)
 - **Steadier framing.** Follow two seated speakers, track a face and reduce
   camera shake.
 - **Smaller files.** Shrink a movie to 720p or 1080p HEVC while keeping HDR.
-- **Small install.** 1.2 MB to download, about 3 MB installed, with no
+- **Small install.** 1.3 MB to download, about 3.5 MB installed, with no
   third-party libraries.
 
 [Review a cut with your agent](#review-a-cut-with-your-agent) · [Connect an agent](#connect-an-agent) · [Recipe guide](docs/recipes.md) · [Review guide](docs/review.md)

@@ -6,6 +6,11 @@ class Illume < Formula
       revision: "5b36e3eddd4ca896257201c0aa6c195cb5654373"
   license "GPL-2.0-only"
 
+  bottle do
+    root_url "https://github.com/andrea-sdl/illume/releases/download/v0.6.0"
+    sha256 arm64_tahoe: "e8df211338d5728482f860c333ad9a6f59873b4fbee9e57f7e64eaa6d2ccda87"
+  end
+
   depends_on xcode: ["26.0", :build]
   depends_on arch: :arm64
   depends_on macos: :tahoe
