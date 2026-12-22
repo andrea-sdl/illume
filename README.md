@@ -4,7 +4,26 @@ Edit local video from a terminal, open a native review window or connect an
 agent over MCP. Illume uses Swift, AVFoundation, VideoToolbox, Metal and Vision.
 The Swift package has no third-party dependencies. [Guida italiana](README.it.md)
 
-[Review a cut with Astra](#review-a-cut-with-astra) · [Try the example](Examples/TalkingHead/README.md#try-a-feedback-round)
+[![Watch the 51-second Illume demo](.github/demo.jpg)](https://github.com/andrea-sdl/illume/releases/download/v0.5.0/illume-demo.mp4)
+
+[Watch the demo](https://github.com/andrea-sdl/illume/releases/download/v0.5.0/illume-demo.mp4) (51 seconds, 5.8 MB, with sound)
+
+## What you get
+
+- **Feedback on the picture.** Draw on a frame, type or dictate a note and get
+  your agent's reply in the same window.
+- **Live preview.** Save the recipe and the open player updates. No export needed.
+- **Titles, captions and layouts.** Make landscape and vertical versions from
+  the same footage.
+- **Cleaner sound.** Isolate a voice from noise and echo, find long pauses and
+  mix two microphones.
+- **Steadier framing.** Follow two seated speakers, track a face and reduce
+  camera shake.
+- **Smaller files.** Shrink a movie to 720p or 1080p HEVC and keep HDR.
+- **A small install.** 1.2 MB to download, about 3 MB installed, with no
+  third-party libraries.
+
+[Review a cut with Astra](#review-a-cut-with-astra) · [Connect an agent](#connect-an-agent) · [Try the example](Examples/TalkingHead/README.md#try-a-feedback-round)
 
 ## Install on macOS
 
@@ -12,8 +31,7 @@ Homebrew installs a prebuilt bottle on Apple Silicon with macOS 26 or newer.
 You do not need Xcode. Rendering needs a Metal device. The player needs a
 logged-in graphical session.
 
-The main branch doubles as a Homebrew tap. While the repository is private,
-you need Git read access and working GitHub credentials for both the tap and the source. Review Formula/illume.rb before trusting it.
+The main branch doubles as a Homebrew tap. Review Formula/illume.rb before trusting it.
 On Homebrew versions without the trust command, omit that step.
 
 ```sh
@@ -274,11 +292,15 @@ are for framing and timing. Use the player for sound and HDR review.
 
 ## Connect an agent
 
-From a dedicated media folder, register the local standard I/O server.
+From a dedicated media folder, register the local standard I/O server with
+Claude Code or Codex.
 
 ```sh
+claude mcp add illume -- "$(command -v illume)" mcp --root "$PWD"
 codex mcp add illume -- "$(command -v illume)" mcp --root "$PWD"
 ```
+
+Claude Code adds the server for that folder only, so start `claude` from there.
 
 Other clients can run the same binary with arguments `mcp --root DIRECTORY`.
 Repeat `--root` for additional directories. The default is the current directory.
@@ -289,7 +311,8 @@ receive an image. Repeat with the same timestamp and a different edit to
 compare. Pass the same arguments to `preview` to show the change locally.
 Use `notes` with the recipe path as `movie` to read feedback. Both preview
 tools work without writing a movie or starting a network listener.
-To unregister from Codex run `codex mcp remove illume`.
+To unregister, run `claude mcp remove illume` from the same folder or
+`codex mcp remove illume`.
 
 [Security and privacy](SECURITY.md) · [Contributing and tests](CONTRIBUTING.md) ·
 [License](LICENSE) · [Release history](CHANGELOG.md)
