@@ -46,8 +46,18 @@ public struct MediaScope: Sendable {
             assets.append(layer.file)
         }
         for name in Set(assets.compactMap({ $0 })) {
-            try require(!name.hasPrefix("/") && !name.split(separator: "/").contains(".."), "Use relative media paths")
+            try checkRelative(name)
             try validate(folder.appendingPathComponent(name))
         }
+        for name in recipe.projects {
+            try checkRelative(name)
+            let project = folder.appendingPathComponent(name).resolvingSymlinksInPath()
+            try require(roots.contains { project.path == $0.path || project.path.hasPrefix($0.path + "/") },
+                        "Outside configured media roots")
+        }
+    }
+
+    private func checkRelative(_ name: String) throws {
+        try require(!name.hasPrefix("/") && !name.split(separator: "/").contains(".."), "Use relative media paths")
     }
 }

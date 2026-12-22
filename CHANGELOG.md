@@ -1,5 +1,14 @@
 # Release history
 
+## Unreleased
+
+- Transparent ProRes 4444 overlays keep their transparency.
+- Point a layer at a HyperFrames or Remotion project. Illume renders it with that tool,
+  reuses the result and refreshes the preview when the project changes.
+  Projects run code, so this needs `--allow-projects`.
+- Place SDR video overlays on HLG, PQ and `sdr2020` recipes, with white at 203 nits in HDR.
+- Review notes name the graphics project on screen and the second inside it.
+
 ## 0.5.0
 
 - Shrink a movie to 720p or 1080p HEVC with `illume convert`. Upright movies stay upright,

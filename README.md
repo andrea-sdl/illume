@@ -16,6 +16,8 @@ third-party dependencies. [Guida italiana](README.it.md)
 - **Live preview.** Save a recipe and the open player updates without an export.
 - **Titles, captions and layouts.** Build landscape and vertical versions from
   the same footage.
+- **Web graphics.** Place transparent videos, or point a layer at a HyperFrames
+  or Remotion project and see it refresh as you edit.
 - **Cleaner sound.** Isolate a voice from noise and echo, detect long pauses
   and mix two microphones.
 - **Steadier framing.** Follow two seated speakers, track a face and reduce
@@ -132,9 +134,9 @@ for the full list of MCP tools and arguments.
 
 ## Read more
 
-- [Recipe guide](docs/recipes.md): clips, modes, styles, layers, animation,
-  audio and ducking, vertical framing, stabilization, HDR, LUTs, sound tools,
-  pauses and conversion.
+- [Recipe guide](docs/recipes.md): clips, modes, styles, layers, graphics
+  projects, animation, audio and ducking, vertical framing, stabilization, HDR,
+  LUTs, sound tools, pauses and conversion.
 - [Review and agent guide](docs/review.md): live preview, notes and drawings,
   the `wait_notes` and `reply` loop, toolbar states, shortcuts, MCP tools,
   temporary layer edits and frame sampling.

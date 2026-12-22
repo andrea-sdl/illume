@@ -29,22 +29,47 @@ struct Look: Decodable {
     let direction: Direction?
     let centered, outline: Bool?
     let font, color: String?
+
+    static let fullFrame = Look(kind: .video, x: 0, y: 0, width: 1, height: 1, opacity: 1, size: nil,
+                                direction: nil, centered: nil, outline: nil, font: nil, color: nil)
 }
 struct Layer: Decodable {
     var enabled: Bool? = nil
-    let style: String
+    let style: String?
+    /// A HyperFrames or Remotion folder, and the composition to render from it.
+    var project: String? = nil
+    var composition: String? = nil
+    /// Set by Illume after rendering `project`. Recipes cannot provide it.
+    var rendered: URL? = nil
     let text, file, font: String?
     let highlight: Int?
     let keyframes: [Keyframe]?
     let sourceStart: Double?
     let audio: AudioSettings?
-    let start, end, fade, fadeOut: Double?
+    let start: Double?
+    var end: Double?
+    let fade, fadeOut: Double?
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, style, project, composition, text, file, font, highlight, keyframes, sourceStart, audio
+        case start, end, fade, fadeOut
+    }
+
+    func check() throws {
+        try require(style != nil || project != nil, "Layers need a style")
+        try require(project == nil || file == nil, "Use project or file, not both")
+        guard let composition else { return }
+        try require(project != nil, "composition requires project")
+        // The value becomes a command argument and a file inside the project.
+        try require(!composition.isEmpty && !composition.hasPrefix("-") && !composition.hasPrefix("/") &&
+                    !composition.split(separator: "/").contains(".."), "Invalid composition: \(composition)")
+    }
 
     func videoRange(duration: Double, available: Double) throws -> Range<Double> {
         let offset = sourceStart ?? 0
         let length = (end ?? duration) - (start ?? 0)
         try require(offset >= 0 && length > 0 && offset + length <= available + 0.000001,
-                    "Video overlay exceeds source: \(style)")
+                    "Video overlay exceeds source: \(project ?? file ?? "")")
         return offset..<(offset + length)
     }
 
@@ -111,6 +136,7 @@ struct Recipe: Decodable {
         }
         try require(convertSDR != true || mode == .pq, "SDR conversion requires PQ output")
         try require(pqLUT == nil || mode == .sdr2020, "PQ LUT requires sdr2020")
+        for layer in layers ?? [] { try layer.check() }
         if let fps { try require((1...120).contains(fps), "Invalid fps") }
         if mode != .sdr { try require(lut == nil, "Only linear SDR LUTs supported") }
     }

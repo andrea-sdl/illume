@@ -64,7 +64,7 @@ final class Tests: XCTestCase {
         for mode in ["sdr","copy","audio","hlg","pq"] {
             let r: Recipe = try LumeKit.load(root.appendingPathComponent(mode+".json"))
             try r.check()
-            for l in r.layers ?? [] { XCTAssertNotNil(styles[l.style]) }
+            for l in r.layers ?? [] { XCTAssertNoThrow(try l.look(in: styles)) }
         }
         let invalid = try JSONDecoder().decode(Recipe.self,from:Data(#"{"mode":"copy","clips":[{"file":"a"}],"lut":"x"}"#.utf8))
         XCTAssertThrowsError(try invalid.check())

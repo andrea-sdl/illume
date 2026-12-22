@@ -170,6 +170,12 @@ try:
         recipe.write_text(json.dumps({"mode": "sdr", "clips": [{"file": "movie.mov"}]}))
         assert "Outside" in tool("frame", fail=True, recipe=str(recipe), seconds=0)
         assert "Outside" in tool("render", fail=True, recipe=str(recipe), output=str(allowed / "output.mov"))
+        # Only the person starting the server can let recipes run code.
+        (allowed / "intro").mkdir()
+        (allowed / "intro" / "index.html").touch()
+        recipe.write_text(json.dumps({"mode": "sdr", "clips": [{"file": "job.json"}], "layers": [{"project": "intro"}]}))
+        assert "--allow-projects" in tool("frame", fail=True, recipe=str(recipe), seconds=0)
+        assert "--allow-projects" in tool("render", fail=True, recipe=str(recipe), output=str(allowed / "output.mov"))
     print("MCP protocol and validation passed")
     if len(sys.argv) > 2:
         integration(Path(sys.argv[2]).resolve())

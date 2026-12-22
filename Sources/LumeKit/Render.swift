@@ -11,18 +11,23 @@ private struct Overlay {
     }
     let content: Content
     let animation: Animation?
+    var video: VideoLayer? {
+        if case .video(let video, _, _) = content { return video }
+        return nil
+    }
 
     init(_ l: Layer, _ s: Look, _ canvas: CGSize, _ root: URL,
          asset: AVMutableComposition, duration: Double, mode: Mode) async throws {
         let length = (l.end ?? duration) - (l.start ?? 0)
         animation = try l.keyframes.map { try Animation($0, duration: length) }
         try require(l.audio == nil || s.kind == .video, "Layer audio requires video")
+        try require(l.project == nil || s.kind == .video, "Graphics projects need a video style")
         try require(l.sourceStart == nil || s.kind == .video, "sourceStart requires video")
         layer = l
         let w = canvas.width, h = canvas.height
         let x = s.x ?? 0, y = s.y ?? 0, width = s.width ?? (1-x), height = s.height ?? (1-y)
         let opacity = s.opacity ?? 1
-        try require(x >= 0 && y >= 0 && width > 0 && height > 0 && x+width <= 1.00001 && y+height <= 1.00001 && (0...1).contains(opacity), "Invalid box: \(l.style)")
+        try require(x >= 0 && y >= 0 && width > 0 && height > 0 && x+width <= 1.00001 && y+height <= 1.00001 && (0...1).contains(opacity), "Invalid box: \(l.style ?? "")")
         let box = CGRect(x: x*w, y: y*h, width: width*w, height: height*h)
         let hex = s.color ?? (s.kind == .gradient ? "000000" : "FFFFFF")
         guard hex.count == 6, let rgb = UInt32(hex,radix:16) else { throw Failure("Use RRGGBB") }
@@ -103,6 +108,19 @@ private extension CIImage {
         if a == 1 { return self }
         return applyingFilter("CIColorMatrix",parameters:["inputAVector":CIVector(x:0,y:0,z:0,w:a)])
     }
+    // Browsers blend encoded colors, Core Image blends light. Follow the browser
+    // for transparent videos, or shadows and soft edges change weight.
+    func blended(over background: CIImage, in space: CGColorSpace) -> CIImage {
+        guard let front = matchedFromWorkingSpace(to: space), let back = background.matchedFromWorkingSpace(to: space),
+              let result = front.composited(over: back).matchedToWorkingSpace(from: space)
+        else { return composited(over: background) }
+        return result
+    }
+}
+extension CIImage {
+    func applying(_ cube: Cube) -> CIImage {
+        applyingFilter("CIColorCube", parameters: ["inputCubeDimension": cube.n, "inputCubeData": cube.data])
+    }
 }
 // CGColorSpace.itur_709 and itur_2020 encode with gamma 2.4, but macOS decodes
 // frames carrying the matching SDR tags with gamma 1.96. Ask Core Video for the
@@ -119,6 +137,14 @@ func colorSpace(for mode: Mode) -> CGColorSpace? {
             kCVImageBufferYCbCrMatrixKey: wide ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2
         ]
         return CVImageBufferCreateColorSpaceFromAttachments(tags as CFDictionary)?.takeRetainedValue()
+    }
+}
+extension Layer {
+    /// Graphics projects fill the frame unless a style places them.
+    func look(in styles: [String: Look]) throws -> Look {
+        guard let style else { return .fullFrame }
+        guard let look = styles[style] else { throw Failure("Unknown style: \(style)") }
+        return look
     }
 }
 func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas: CGSize, toneMap: Bool) async throws -> (AVVideoComposition, [MixInput]) {
@@ -147,7 +173,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
     var audio = [MixInput]()
     var trackIDs = [CMPersistentTrackID]()
     for layer in spec.layers ?? [] where layer.enabled != false {
-        guard let look = styles[layer.style] else { throw Failure("Unknown style: \(layer.style)") }
+        let look = try layer.look(in: styles)
         let a = layer.start ?? 0, b = layer.end ?? duration
         try require(a >= 0 && a < b && b <= duration+0.0001 && (layer.fade ?? 0) >= 0 && (layer.fadeOut ?? 0) >= 0, "Invalid overlay times")
         let overlay = try await Overlay(layer, look, canvas, root, asset: asset, duration: duration, mode: spec.mode)
@@ -164,10 +190,16 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
     let transform = flip.concatenating(track.preferredTransform).concatenating(flip)
     let bounds = CGRect(origin: .zero, size: canvas)
     let video = AVMutableVideoComposition(propertiesOf: asset)
-    video.customVideoCompositorClass = Compositor.self
-    if spec.mode == .sdr2020 || spec.convertSDR == true {
-        video.customVideoCompositorClass = SignalCompositor.self
+    // Keep AVFoundation from converting standard color before Illume places it in HDR.
+    let signal = spec.mode == .sdr2020 || spec.convertSDR == true || overlays.contains { $0.video?.graded == true }
+    if overlays.contains(where: { $0.video?.transparent == true }) {
+        video.customVideoCompositorClass = signal ? TransparentSignalCompositor.self : TransparentCompositor.self
+    } else {
+        video.customVideoCompositorClass = signal ? SignalCompositor.self : Compositor.self
     }
+    // Clips marked convertSDR already go through Core Image. Match their graphics.
+    let managed = sdr || spec.mode == .sdr2020 || spec.convertSDR == true
+    let white = managed ? nil : Cube(whiteFor: spec.mode)
     video.instructions = [FrameInstruction(track: track, duration: asset.duration, overlays: trackIDs) { source, output, request in
         let time = request.compositionTime.seconds
         var options: [CIImageOption: Any] = [:]
@@ -188,7 +220,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
             frame = frame.transformed(by: CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: -left, ty: -bottom))
         }
         if let cube {
-            frame = frame.applyingFilter("CIColorCube",parameters:["inputCubeDimension":cube.n,"inputCubeData":cube.data])
+            frame = frame.applying(cube)
         }
         for overlay in overlays {
             let a = overlay.layer.alpha(time,duration)
@@ -198,7 +230,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
             case .still(let still):
                 image = still
             case .video(let video, let box, let opacity):
-                image = Overlay.place(try video.frame(request, sdr: sdr), box, true).alphaScaled(opacity)
+                image = Overlay.place(try video.frame(request, managed: managed, white: white), box, true).alphaScaled(opacity)
             }
             var alpha = a
             if let animation = overlay.animation {
@@ -206,7 +238,12 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
                 image = image.transformed(by: pose.transform(in: canvas, around: image.extent))
                 alpha *= pose.opacity
             }
-            frame = image.alphaScaled(alpha).composited(over: frame)
+            image = image.alphaScaled(alpha)
+            if sdr && overlay.video?.transparent == true {
+                frame = image.blended(over: frame, in: space)
+            } else {
+                frame = image.composited(over: frame)
+            }
         }
         ctx.render(frame, to: output, bounds: bounds, colorSpace: space)
         // AVPlayer assumes gamma 2.4 for composited SDR frames without a color

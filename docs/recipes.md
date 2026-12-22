@@ -95,7 +95,7 @@ delivery or HDR output.
 | `copy` | `.mov` | Cuts without re-encoding. Cut points depend on keyframes. Disallows `layers`, `lut`, `fps`, `layout`, `stabilization` and `audio`. Joining multiple HEVC clips triggers re-encoding with a warning to keep cuts exact. |
 | `audio` | `.m4a` | Extracts and mixes audio to M4A. Allows `audio` settings. Disallows `layers`, `lut`, `fps`, `layout` and `stabilization`. Cannot be previewed. |
 | `sdr` | `.mov` | Encodes Rec.709 SDR. Converts HLG and PQ sources to Rec.709 before applying `lut` and `layers`. |
-| `sdr2020` | `.mov` or `.mp4` | Encodes 10-bit HEVC (Main 10) SDR Rec.2020. Accepts SDR Rec.2020 input, or PQ Rec.2020 input with `pqLUT`. Supports text, gradient and image layers only; no video overlays. |
+| `sdr2020` | `.mov` or `.mp4` | Encodes 10-bit HEVC (Main 10) SDR Rec.2020. Accepts SDR Rec.2020 input, or PQ Rec.2020 input with `pqLUT`. Video overlays must be SDR. |
 | `hlg` | `.mov` | Experimental HEVC HDR output. Source must already use HLG. Check results on an HDR reference display. Dynamic Dolby Vision metadata is lost. |
 | `pq` | `.mov` | Experimental HEVC HDR output. Source must already use PQ unless `convertSDR` is `true`. Check results on an HDR reference display. Dynamic Dolby Vision metadata is lost. |
 
@@ -149,11 +149,13 @@ timeline**.
 
 | Field | Applies to | Default | Description |
 | --- | --- | --- | --- |
-| `style` | All | Required | Name of a style defined in the `styles` file. |
+| `style` | All | Required without `project` | Name of a style defined in the `styles` file. |
+| `project` | `video` | None | Folder of a [HyperFrames or Remotion project](#graphics-from-hyperframes-or-remotion), used instead of `file`. |
+| `composition` | `video` | `index.html` for HyperFrames | Composition to render from `project`. Required for Remotion. |
 | `text` | `text` | Required for `text` | Single line of text to render. |
 | `file` | `image`, `video` | Required for `image`/`video` | Path to the image or video file, relative to the recipe folder. |
 | `start` | All | `0` | Start time on the final timeline, in seconds (inclusive). |
-| `end` | All | End of timeline | End time on the final timeline, in seconds (exclusive). |
+| `end` | All | End of timeline, or of the graphic with `project` | End time on the final timeline, in seconds (exclusive). |
 | `fade` | All | No fade | Fade-in and fade-out duration in seconds. |
 | `fadeOut` | All | Value of `fade` | Separate fade-out duration in seconds. Use without `fade` to appear at full opacity and fade out. |
 | `font` | `text` | Style's `font` | Overrides the style's font for this layer. |
@@ -169,9 +171,12 @@ Video layer rules:
   layer duration exceeds the overlay file's duration.
 - Without `audio`, a video layer is silent.
 - In `sdr` recipes, HLG and PQ video overlays are converted to Rec.709.
-- In `hlg` and `pq` recipes, video overlays must match the recipe's transfer
-  curve.
-- `sdr2020` recipes do not support video overlays.
+- In `hlg` and `pq` recipes, HDR overlays must match the recipe's transfer
+  curve. SDR overlays are placed with their white at 203 nits, the reference
+  level for graphics. With `convertSDR`, they match the converted clip instead.
+- `sdr2020` recipes accept SDR video overlays only.
+- Transparent videos keep their transparency. Use ProRes 4444 in a `.mov` file
+  with SDR color.
 
 ### Example: titles with a styles file
 
@@ -276,6 +281,47 @@ Save the recipe as `titles.json`:
 Run `illume titles.json titled.mov` to render the new movie `titled.mov`. The
 gradient sits behind the text because it appears first in `layers`.
 `"highlight": 2` colors the third word (`Illume`) gold.
+
+## Graphics from HyperFrames or Remotion
+
+A layer can point to a [HyperFrames](https://github.com/heygen-com/hyperframes)
+or [Remotion](https://www.remotion.dev) project. Illume asks that tool to render
+the project with a transparent background, then places the result like any other
+video. Illume does not draw web pages itself.
+
+Save this recipe as `graphics.json`, next to `input.mov` and a HyperFrames
+project in a folder named `lower-third`:
+
+```json
+{
+  "mode": "sdr",
+  "clips": [{"file": "input.mov"}],
+  "layers": [{"project": "lower-third", "start": 1}]
+}
+```
+
+```sh
+illume graphics.json final.mov --allow-projects
+```
+
+- **Permission.** Rendering a project runs its code. Illume refuses until you
+  add `--allow-projects`. Use it only with projects you trust.
+- **Install the tool first.** Illume looks in the project's `node_modules`, then
+  in its parent folders, then on your `PATH`. It never downloads a tool. To
+  choose a command yourself, set `ILLUME_HYPERFRAMES` or `ILLUME_REMOTION` to
+  its full path.
+- **HyperFrames** renders `index.html`. Name another page with `composition`,
+  such as `"composition": "compositions/intro.html"`. It uses the recipe's `fps`.
+- **Remotion** needs the composition ID, such as `"composition": "Title"`. The
+  frame rate comes from the composition. Remotion has its own license, and some
+  companies have to pay for it.
+- **Position.** Without a `style`, the graphic fills the frame. Add a style of
+  kind `video` to place it in a box.
+- **Length.** Without `end`, the layer lasts as long as the graphic.
+- **Rendering again.** Illume keeps the result in `~/Library/Caches/Illume` and
+  renders again only after a project file changes. It ignores hidden files and
+  folders named `node_modules`, `renders`, `out` or `dist`, and does not notice
+  changes to files outside the project. Results unused for 30 days are deleted.
 
 ## Animation
 
@@ -568,8 +614,7 @@ or `.mp4`.
   LUT in `lut`.
 - Illume checks the output container and HEVC color records and stops if it
   cannot verify the encoder layout.
-- Only text, gradient and image overlays are supported in `sdr2020`. Video
-  overlays are not supported.
+- Video overlays must be SDR in `sdr2020`.
 
 ### HDR delivery (`hlg`, `pq` and `convertSDR`)
 

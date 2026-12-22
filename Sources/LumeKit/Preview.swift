@@ -30,7 +30,20 @@ public struct Preview {
     private let timeline: Timeline
     public var duration: Double { timeline.duration.seconds }
 
-    public init(_ path: URL, scope: MediaScope? = nil, edit: String? = nil) async throws {
+    /// Graphics projects on the timeline.
+    public let graphics: [PlacedGraphic]
+
+    public init(_ path: URL, scope: MediaScope? = nil, edit: String? = nil,
+                graphics access: GraphicsAccess = .denied) async throws {
+        let recipe = try Self.recipe(path, scope: scope, edit: edit)
+        try access.check(recipe)
+        try require(recipe.mode != .audio, "Preview requires video")
+        let root = path.deletingLastPathComponent()
+        timeline = try await prepare(recipe, root: root, scope: scope, graphics: access)
+        graphics = try PlacedGraphic.list(timeline.recipe, root: root, duration: timeline.duration.seconds)
+    }
+
+    private static func recipe(_ path: URL, scope: MediaScope?, edit: String?) throws -> Recipe {
         try scope?.validate(path)
         var recipe: Recipe = try load(path)
         if let edit {
@@ -38,10 +51,29 @@ public struct Preview {
             try change.apply(to: &recipe)
         }
         try recipe.check()
-        try require(recipe.mode != .audio, "Preview requires video")
-        let root = path.deletingLastPathComponent()
-        try scope?.validate(recipe, at: root)
-        timeline = try await prepare(recipe, root: root, scope: scope)
+        try scope?.validate(recipe, at: path.deletingLastPathComponent())
+        return recipe
+    }
+
+    /// Changes when the recipe or one of its graphics projects does.
+    public static func version(of path: URL, scope: MediaScope? = nil, edit: String? = nil) async throws -> String {
+        try scope?.validate(path)
+        let date = try FileManager.default.attributesOfItem(atPath: path.path)[.modificationDate] as? Date
+        var parts = [String(date?.timeIntervalSince1970 ?? 0)]
+        // An unfinished recipe has no readable projects. Its own date is enough.
+        if let recipe = try? recipe(path, scope: scope, edit: edit) {
+            let root = path.deletingLastPathComponent()
+            for layer in recipe.layers ?? [] {
+                if let project = try? recipe.graphicsProject(layer, root: root) { parts.append((try? project.fingerprint()) ?? "") }
+            }
+        }
+        return parts.joined(separator: " ")
+    }
+
+    /// Projects whose code the recipe runs.
+    public static func projects(in path: URL) throws -> [String] {
+        let recipe: Recipe = try load(path)
+        return recipe.projects
     }
 
     public func playerItem() -> AVPlayerItem {

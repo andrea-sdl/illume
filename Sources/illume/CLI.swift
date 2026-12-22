@@ -5,8 +5,14 @@ import LumeKit
     static let version = "0.5.0"
 
     @MainActor static func main() async {
-        let args = CommandLine.arguments
+        // A reply is free text, so leave its words alone.
+        let flag = CommandLine.arguments.dropFirst().first == "reply" ? nil : "--allow-projects"
+        let args = CommandLine.arguments.filter { $0 != flag }
+        let allowProjects = args.count < CommandLine.arguments.count
         let command = URL(fileURLWithPath: args[0]).lastPathComponent
+        let graphics = GraphicsAccess(allowed: allowProjects) { name in
+            FileHandle.standardError.write(Data("\(command): Rendering \(name).\n".utf8))
+        }
         do {
             switch args.dropFirst().first {
             case "--version":
@@ -21,11 +27,11 @@ import LumeKit
                 var options = args.dropFirst(2).makeIterator()
                 while let option = options.next() {
                     guard option == "--root", let directory = options.next() else {
-                        throw Failure("Usage: \(command) mcp [--root directory]...")
+                        throw Failure("Usage: \(command) mcp [--allow-projects] [--root directory]...")
                     }
                     roots.append(directory)
                 }
-                try await MCP.serve(scope: MediaScope(paths: roots))
+                try await MCP.serve(scope: MediaScope(paths: roots), allowProjects: allowProjects)
                 return
             case "frame", "stream":
                 let stream = args[1] == "stream"
@@ -33,7 +39,8 @@ import LumeKit
                 guard (length...length+1).contains(args.count), let start = Double(args[3]),
                       let count = Int(stream ? args[4] : "1"), let step = Double(stream ? args[5] : "1")
                 else { throw Failure("Use frame recipe.json seconds or stream recipe.json seconds count step") }
-                let preview = try await Preview(URL(fileURLWithPath: args[2]), edit: args.count > length ? args.last : nil)
+                let preview = try await Preview(URL(fileURLWithPath: args[2]), edit: args.count > length ? args.last : nil,
+                                                graphics: graphics)
                 try await preview.frames(start: start, count: count, step: step) { time, data in
                     if stream {
                         let row: [String: Any] = ["seconds": time, "jpeg": data.base64EncodedString()]
@@ -46,7 +53,7 @@ import LumeKit
                 }
                 return
             case "wait_notes", "reply", "preview", "review", "status", "play", "pause", "seek", "notes":
-                print(try await review(Array(args.dropFirst())))
+                print(try await review(Array(args.dropFirst()), allowProjects: allowProjects))
                 return
             case "--help", "-h", nil:
                 print("""
@@ -63,6 +70,7 @@ import LumeKit
                 \(command) convert movie.mov smaller.mp4 720|1080 [quality]  (HEVC, quality 0 to 1)
                 \(command) pauses movie.mov recipe.json [thresholdDB minimumSeconds retainedSeconds]
                 \(command) mcp [--root directory]
+                Add --allow-projects to run HyperFrames or Remotion projects named by a recipe.
                 \(command) --version
                 """)
                 return
@@ -101,7 +109,7 @@ import LumeKit
             }
             guard args.count == 3 else { throw Failure("\(command) project.json output.mov|output.m4a") }
             let start = ProcessInfo.processInfo.systemUptime
-            let length = try await export(URL(fileURLWithPath:args[1]),to:URL(fileURLWithPath:args[2]))
+            let length = try await export(URL(fileURLWithPath:args[1]),to:URL(fileURLWithPath:args[2]), graphics: graphics)
             let elapsed = ProcessInfo.processInfo.systemUptime-start
             print(length/elapsed)
         } catch {

@@ -28,6 +28,16 @@ struct NoteStroke: Codable, Equatable {
     }
 }
 
+extension [NoteStroke] {
+    /// The area covered by a drawing, or nil without one.
+    var bounds: CGRect? {
+        let points = flatMap(\.points)
+        guard let left = points.map(\.x).min(), let right = points.map(\.x).max(),
+              let top = points.map(\.y).min(), let bottom = points.map(\.y).max() else { return nil }
+        return CGRect(x: left, y: top, width: right - left, height: bottom - top)
+    }
+}
+
 struct ReviewCanvas: View {
     @ObservedObject var session: Session
     @State private var drawing = NoteStroke()

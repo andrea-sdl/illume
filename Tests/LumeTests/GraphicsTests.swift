@@ -1,0 +1,288 @@
+import AVFoundation
+import CoreImage
+import XCTest
+@testable import illume
+@testable import LumeKit
+
+final class GraphicsTests: XCTestCase {
+    private var root = URL(fileURLWithPath: "/")
+    private let manager = FileManager.default
+
+    override func setUpWithError() throws {
+        root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws { try manager.removeItem(at: root) }
+
+    private func write(_ text: String, to path: String, executable: Bool = false) throws {
+        let file = root.appendingPathComponent(path)
+        try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: file)
+        if executable { try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path) }
+    }
+
+    private func recipe(_ layers: String, mode: String = "sdr") throws -> Recipe {
+        try JSONDecoder().decode(Recipe.self, from: Data(#"{"mode":"\#(mode)","clips":[{"file":"v.mov"}],"layers":[\#(layers)]}"#.utf8))
+    }
+
+    private func project(_ name: String = "intro", composition: String? = nil, fps: Int? = nil) throws -> GraphicsProject {
+        try GraphicsProject(name: name, root: root, composition: composition, fps: fps)
+    }
+
+    func testLayerRules() throws {
+        XCTAssertNoThrow(try recipe(#"{"project":"intro"}"#).check())
+        XCTAssertNoThrow(try recipe(#"{"project":"intro","composition":"parts/title.html"}"#).check())
+        for layer in [#"{"text":"No style"}"#, #"{"style":"a","composition":"Title"}"#,
+                      #"{"project":"intro","file":"b.mov"}"#, #"{"project":"intro","composition":"--config=x"}"#,
+                      #"{"project":"intro","composition":"../x.html"}"#, #"{"project":"intro","composition":"/x.html"}"#] {
+            XCTAssertThrowsError(try recipe(layer).check(), layer)
+        }
+        // A recipe must not choose which file stands in for the rendered project.
+        XCTAssertNil(try recipe(#"{"project":"intro","rendered":"file:///private.mov"}"#).layers?.first?.rendered)
+    }
+
+    func testProjectsNeedPermission() throws {
+        let graphics = try recipe(#"{"project":"intro"},{"project":"intro"},{"project":"old","enabled":false}"#)
+        XCTAssertEqual(graphics.projects, ["intro"])
+        XCTAssertThrowsError(try GraphicsAccess.denied.check(graphics))
+        XCTAssertNoThrow(try GraphicsAccess(allowed: true).check(graphics))
+        XCTAssertNoThrow(try GraphicsAccess.denied.check(try recipe(#"{"style":"a"}"#)))
+    }
+
+    func testProjectsStayInsideTheAllowedFolders() throws {
+        try write("", to: "media/v.mov")
+        try write("", to: "media/intro/index.html")
+        try write("", to: "private/index.html")
+        let media = root.appendingPathComponent("media")
+        try manager.createSymbolicLink(at: media.appendingPathComponent("link"),
+                                       withDestinationURL: root.appendingPathComponent("private"))
+        let scope = try MediaScope(paths: [media.path])
+        XCTAssertNoThrow(try scope.validate(try recipe(#"{"project":"intro"}"#), at: media))
+        for name in ["../private", "link", root.path + "/private"] {
+            XCTAssertThrowsError(try scope.validate(try recipe(#"{"project":"\#(name)"}"#), at: media), name)
+        }
+    }
+
+    func testChoosesTheTool() throws {
+        try write("", to: "intro/index.html")
+        XCTAssertEqual(try project().tool, .hyperframes)
+        XCTAssertThrowsError(try project(composition: "missing.html"))
+        XCTAssertThrowsError(try project("missing"))
+        let output = URL(fileURLWithPath: "/tmp/a.mov")
+        XCTAssertEqual(try project(fps: 25).arguments(to: output).suffix(2), ["--fps", "25"])
+
+        try write(#"{"dependencies":{"remotion":"4.0.0"}}"#, to: "react/package.json")
+        XCTAssertThrowsError(try project("react"), "Remotion needs a composition")
+        let react = try project("react", composition: "Title")
+        XCTAssertEqual(react.tool, .remotion)
+        XCTAssertEqual(react.arguments(to: output).prefix(3), ["render", "Title", "/tmp/a.mov"])
+    }
+
+    func testFindsTheInstalledTool() throws {
+        try write("", to: "intro/index.html")
+        XCTAssertThrowsError(try project().findTool(["ILLUME_HYPERFRAMES": "hyperframes"]))
+        try write("#!/bin/sh\n", to: "bin/hyperframes", executable: true)
+        XCTAssertEqual(try project().findTool(["PATH": root.path + "/bin"]).path, root.path + "/bin/hyperframes")
+        try write("#!/bin/sh\n", to: "node_modules/.bin/hyperframes", executable: true)
+        XCTAssertEqual(try project().findTool(["PATH": root.path + "/bin"]).path, root.path + "/node_modules/.bin/hyperframes")
+        XCTAssertEqual(try project().findTool(["ILLUME_HYPERFRAMES": root.path + "/bin/hyperframes"]).path,
+                       root.path + "/bin/hyperframes")
+    }
+
+    func testRendersAgainOnlyAfterAChange() async throws {
+        try write("one", to: "intro/index.html")
+        // Stands in for HyperFrames. Writes its own files into the project, as the real one does.
+        try write("""
+        #!/bin/sh
+        echo run >> "$PWD/../runs"
+        mkdir -p .hyperframes renders && date > .hyperframes/log && date > renders/old.mov
+        if grep -q broken index.html; then echo "Line 3 is broken"; echo "    at main (index.js:1)"; exit 2; fi
+        while [ "$1" != --output ]; do shift; done
+        cp index.html "$2"
+        """, to: "node_modules/.bin/hyperframes", executable: true)
+        let cache = root.appendingPathComponent("cache")
+        let access = GraphicsAccess(allowed: true)
+        func runs() throws -> Int { try String(contentsOf: root.appendingPathComponent("runs"), encoding: .utf8).split(separator: "\n").count }
+
+        let first = try await project().movie(access: access, cache: cache)
+        XCTAssertEqual(try String(contentsOf: first, encoding: .utf8), "one")
+        let same = try await project().movie(access: access, cache: cache)
+        XCTAssertEqual(same, first)
+        XCTAssertEqual(try runs(), 1)
+
+        try write("changed", to: "intro/index.html")
+        let second = try await project().movie(access: access, cache: cache)
+        XCTAssertNotEqual(second, first)
+        XCTAssertEqual(try runs(), 2)
+
+        try write("broken page", to: "intro/index.html")
+        do {
+            _ = try await project().movie(access: access, cache: cache)
+            XCTFail("Expected the tool's error")
+        } catch {
+            XCTAssertEqual(String(describing: error), "intro: hyperframes failed\nLine 3 is broken")
+        }
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: cache.path).count, 2, "Left a partial movie")
+    }
+
+    func testCancellationStopsTheTool() async throws {
+        try write("", to: "intro/index.html")
+        // The child must stop too, like a browser started by the real tool.
+        try write("#!/bin/sh\nsleep 30 &\necho $! > ../child\nwait\n", to: "node_modules/.bin/hyperframes", executable: true)
+        let cache = root.appendingPathComponent("cache"), child = root.appendingPathComponent("child")
+        let project = try project()
+        let task = Task { try await project.movie(access: GraphicsAccess(allowed: true), cache: cache) }
+        var id: pid_t?
+        for _ in 0..<200 where id == nil {
+            try await Task.sleep(for: .milliseconds(20))
+            id = (try? String(contentsOf: child, encoding: .utf8)).flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        }
+        let started = try XCTUnwrap(id)
+        task.cancel()
+        let result = await task.result
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
+        for _ in 0..<100 where kill(started, 0) == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertNotEqual(kill(started, 0), 0, "The tool's child is still running")
+    }
+
+    func testPreviewVersionFollowsTheProject() async throws {
+        try write("", to: "intro/index.html")
+        let path = root.appendingPathComponent("cut.json")
+        try write(#"{"mode":"sdr","clips":[{"file":"v.mov"}],"layers":[{"project":"intro"}]}"#, to: "cut.json")
+        let before = try await Preview.version(of: path)
+        try write("", to: "intro/node_modules/a.js")
+        let unchanged = try await Preview.version(of: path)
+        XCTAssertEqual(unchanged, before)
+        try write("new", to: "intro/index.html")
+        let after = try await Preview.version(of: path)
+        XCTAssertNotEqual(after, before)
+        XCTAssertEqual(try Preview.projects(in: path), ["intro"])
+    }
+
+    @MainActor func testNotesNameTheGraphic() throws {
+        try write(#"{"low":{"kind":"video","x":0,"y":0,"width":0.5,"height":0.25}}"#, to: "styles.json")
+        try write(#"""
+        {"mode":"sdr","clips":[{"file":"v.mov"}],"styles":"styles.json","layers":[
+          {"project":"intro","start":2,"end":6},
+          {"project":"titles","composition":"Name","style":"low","start":4,"end":8,"sourceStart":1.5},
+          {"project":"hidden","enabled":false}]}
+        """#, to: "cut.json")
+        let recipe: Recipe = try LumeKit.load(root.appendingPathComponent("cut.json"))
+        let graphics = try PlacedGraphic.list(recipe, root: root, duration: 10)
+        func note(at time: Double, from start: Double? = nil, stroke: [CGPoint] = []) throws -> [GraphicReference]? {
+            let session = Session()
+            session.movie = root.appendingPathComponent(UUID().uuidString)
+            session.graphics = graphics
+            session.anchor = start
+            session.point = time
+            session.draft = "Slower"
+            var drawing = NoteStroke()
+            stroke.forEach { drawing.append($0, in: CGRect(x: 0, y: 0, width: 1000, height: 1000)) }
+            if !stroke.isEmpty { session.strokes = [drawing] }
+            session.save()
+            return try XCTUnwrap(session.notes.first).graphics
+        }
+        let intro = GraphicReference(layer: 0, project: "intro", composition: nil, seconds: 3)
+        let title = GraphicReference(layer: 1, project: "titles", composition: "Name", seconds: 2.5)
+        XCTAssertNil(try note(at: 1))
+        XCTAssertEqual(try note(at: 5), [intro, title])
+        XCTAssertEqual(try note(at: 5, stroke: [CGPoint(x: 100, y: 900), CGPoint(x: 200, y: 900)]), [intro, title])
+        XCTAssertEqual(try note(at: 5, stroke: [CGPoint(x: 700, y: 100), CGPoint(x: 800, y: 200)]), [intro], "Drawn outside the title")
+        XCTAssertEqual(try note(at: 3, from: 1)?.map(\.seconds), [0], "The range starts before the graphic")
+        XCTAssertNil(try note(at: 8.5))
+    }
+
+    func testGraphicsWhiteFollowsBT2408() {
+        XCTAssertEqual(graphicsSignal(1, 1, 1, mode: .pq)[0], 0.58, accuracy: 0.002)
+        XCTAssertEqual(graphicsSignal(1, 1, 1, mode: .hlg)[1], 0.75, accuracy: 0.002)
+        for mode in [Mode.pq, .hlg] {
+            XCTAssertEqual(graphicsSignal(0, 0, 0, mode: mode)[2], 0, accuracy: 0.001)
+        }
+        XCTAssertNil(Cube(whiteFor: .sdr))
+    }
+
+    func testTransparentVideoBlends() async throws {
+        // Half red over blue, blended on stored values as a browser does.
+        let result = try await composite(mode: "sdr", transfer: AVVideoTransferFunction_ITU_R_709_2,
+                                         primaries: AVVideoColorPrimaries_ITU_R_709_2, matrix: AVVideoYCbCrMatrix_ITU_R_709_2)
+        let red = 0.2126 * 0.5 * 255, blue = 0.0722 * 0.5 * 255
+        XCTAssertEqual(result.covered, 16 + (red + blue) * 219 / 255, accuracy: 3)
+        XCTAssertEqual(result.clear, 16 + 0.0722 * 219, accuracy: 3)
+    }
+
+    func testStandardGraphicsOnHLG() async throws {
+        let result = try await composite(mode: "hlg", transfer: AVVideoTransferFunction_ITU_R_2100_HLG,
+                                         primaries: AVVideoColorPrimaries_ITU_R_2020, matrix: AVVideoYCbCrMatrix_ITU_R_2020,
+                                         color: [255, 255, 255, 255])
+        XCTAssertEqual(result.covered, 16 + 0.75 * 219, accuracy: 3)
+        XCTAssertEqual(result.clear, 16 + 0.0593 * 219, accuracy: 3)
+    }
+
+    /// Luma where the graphic covers a blue clip, and where it is clear.
+    private func composite(mode: String, transfer: String, primaries: String, matrix: String,
+                           color: [UInt8] = [0, 0, 255, 128]) async throws -> (covered: Double, clear: Double) {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Rendering needs Metal")
+        let blue: [UInt8] = [255, 0, 0, 255]
+        try await movie("v.mov", codec: mode == "sdr" ? .proRes422 : .hevc, transfer, primaries, matrix, left: blue, right: blue)
+        try await movie("g.mov", codec: .proRes4444, AVVideoTransferFunction_ITU_R_709_2, AVVideoColorPrimaries_ITU_R_709_2,
+                        AVVideoYCbCrMatrix_ITU_R_709_2, left: color, right: [0, 0, 0, 0])
+        try write(#"{"full":{"kind":"video"}}"#, to: "styles.json")
+        try write(#"{"mode":"\#(mode)","styles":"styles.json","clips":[{"file":"v.mov"}],"layers":[{"style":"full","file":"g.mov"}]}"#, to: "cut.json")
+        let output = root.appendingPathComponent("result.mov")
+        _ = try await export(root.appendingPathComponent("cut.json"), to: output)
+        let asset = AVURLAsset(url: output)
+        let track = try await asset.loadTracks(withMediaType: .video).first
+        let frames = AVAssetReaderTrackOutput(track: try XCTUnwrap(track), outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
+        let reader = try AVAssetReader(asset: asset)
+        reader.add(frames)
+        XCTAssertTrue(reader.startReading())
+        let pixels = try XCTUnwrap(CMSampleBufferGetImageBuffer(try XCTUnwrap(frames.copyNextSampleBuffer())))
+        CVPixelBufferLockBaseAddress(pixels, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+        let row = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0) * 90
+        let y = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixels, 0)).assumingMemoryBound(to: UInt8.self)
+        return (Double(y[row + 80]), Double(y[row + 240]))
+    }
+
+    /// A 320 × 180 movie with two halves of BGRA color, stored without conversion of tags.
+    private func movie(_ name: String, codec: AVVideoCodecType, _ transfer: String, _ primaries: String, _ matrix: String,
+                       left: [UInt8], right: [UInt8]) async throws {
+        let writer = try AVAssetWriter(outputURL: root.appendingPathComponent(name), fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: codec, AVVideoWidthKey: 320, AVVideoHeightKey: 180,
+            AVVideoColorPropertiesKey: [AVVideoColorPrimariesKey: primaries, AVVideoTransferFunctionKey: transfer,
+                                        AVVideoYCbCrMatrixKey: matrix]])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: 320, kCVPixelBufferHeightKey as String: 180])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        for frame in 0..<15 {
+            while !input.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 1_000_000) }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &buffer)
+            let pixels = try XCTUnwrap(buffer)
+            for (key, value) in [(kCVImageBufferColorPrimariesKey, primaries), (kCVImageBufferTransferFunctionKey, transfer),
+                                 (kCVImageBufferYCbCrMatrixKey, matrix), (kCVImageBufferAlphaChannelModeKey, kCVImageBufferAlphaChannelMode_StraightAlpha as String)] {
+                CVBufferSetAttachment(pixels, key, value as CFString, .shouldPropagate)
+            }
+            CVPixelBufferLockBaseAddress(pixels, [])
+            let bytes = try XCTUnwrap(CVPixelBufferGetBaseAddress(pixels)).assumingMemoryBound(to: UInt8.self)
+            for row in 0..<180 {
+                for column in 0..<320 {
+                    for channel in 0..<4 {
+                        bytes[row * CVPixelBufferGetBytesPerRow(pixels) + column * 4 + channel] = (column < 160 ? left : right)[channel]
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: Int64(frame), timescale: 30)))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+    }
+}

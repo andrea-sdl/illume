@@ -14,6 +14,14 @@ Requests are limited to 1 MiB, metadata to 32 MiB, timelines to four hours,
 ID to interrupt work. Cancellation is cooperative. A system decoder may take
 time to return. The direct CLI has the permissions of your account.
 
+HyperFrames and Remotion projects are programs. A recipe that names one runs
+its code with the permissions of your account, including network access. Illume
+refuses unless you pass `--allow-projects`, or choose Allow when opening the
+recipe in the review window. MCP tools cannot grant this. The permission covers
+every project named by the recipes you open that way, including later edits, so
+an agent that can edit those files can run code. Illume checks that a project
+folder is inside the MCP roots, but does not confine what the project does.
+
 These checks do not isolate a hostile local process. The review window is
 shared within the login session. Use trusted clients, recipes and media
 directories. Avoid shared writable folders, untrusted playlists and modifying

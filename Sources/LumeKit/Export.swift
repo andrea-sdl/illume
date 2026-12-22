@@ -4,6 +4,11 @@ func transfer(_ track: AVAssetTrack) async throws -> String? {
     guard let desc = try await track.load(.formatDescriptions).first else { return nil }
     return CMFormatDescriptionGetExtension(desc,extensionKey:kCMFormatDescriptionExtension_TransferFunction) as? String
 }
+func videoLength(_ movie: URL) async throws -> Double {
+    let asset = AVURLAsset(url: movie, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+    guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw Failure("The graphics tool wrote no video") }
+    return try await track.load(.timeRange).duration.seconds
+}
 func isHDR(_ t: String?) -> Bool {
     t == AVVideoTransferFunction_ITU_R_2100_HLG || t == AVVideoTransferFunction_SMPTE_ST_2084_PQ
 }
@@ -24,11 +29,13 @@ func selectAudio(_ source: AVAsset, preferStereo: Bool) async throws -> AVAssetT
     return selected
 }
 
-public func export(_ path: URL, to output: URL, scope: MediaScope? = nil) async throws -> Double {
+public func export(_ path: URL, to output: URL, scope: MediaScope? = nil,
+                   graphics: GraphicsAccess = .denied) async throws -> Double {
     try scope?.validate(path)
     try scope?.validate(output, output: true)
     let spec: Recipe = try load(path)
     try spec.check()
+    try graphics.check(spec)
     let fm = FileManager.default
     let audioOnly = spec.mode == .audio
     var ext = audioOnly ? "m4a" : "mov"
@@ -36,7 +43,7 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil) async 
     try require(output.pathExtension.lowercased() == ext && !fm.fileExists(atPath:output.path), "Expected new .\(ext) file")
     let root = path.deletingLastPathComponent()
     try scope?.validate(spec, at: root)
-    let timeline = try await prepare(spec, root: root, scope: scope)
+    let timeline = try await prepare(spec, root: root, scope: scope, graphics: graphics)
     let asset = timeline.asset
     let composition = timeline.composition
     let mix = timeline.mix
@@ -101,7 +108,8 @@ struct Timeline {
     let hasAudio: Bool
 }
 
-func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?) async throws -> Timeline {
+func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
+             graphics: GraphicsAccess) async throws -> Timeline {
     var spec = recipe
     let audioOnly = spec.mode == .audio
     let asset = AVMutableComposition()
@@ -193,6 +201,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?) async throws -> Ti
     var composition: AVVideoComposition?
     var overlays = [MixInput]()
     if !audioOnly && spec.mode != .copy {
+        try await spec.renderGraphics(root: root, duration: cursor.seconds, access: graphics)
         (composition, overlays) = try await render(asset, spec, root, canvas, toneMap: spec.mode == .sdr && isHDR(firstTransfer))
     }
     let mix = try makeAudioMix(asset, main: hasAudio ? audio : nil, settings: spec.audio,

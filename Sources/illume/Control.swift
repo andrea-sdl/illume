@@ -11,6 +11,7 @@ private struct Command: Codable {
     var edit: String?
     var token: UUID?
     var response: String?
+    var allowProjects: Bool?
 }
 
 private struct State: Codable {
@@ -22,6 +23,8 @@ private struct State: Codable {
     var preview: String?
     var revision: Int?
     var previewError: String?
+    /// The graphics project being rendered.
+    var rendering: String?
     var error: String?
     var pending: Note?
     var token: UUID?
@@ -57,7 +60,7 @@ extension Session {
                     }
                 } else if command.action == "status", let previewURL, revision == 0 {
                     try allowed.validate(previewURL)
-                    return State(preview: previewURL.path, revision: 0, previewError: previewError)
+                    return State(preview: previewURL.path, revision: 0, previewError: previewError, rendering: rendering)
                 } else {
                     if let movie { try allowed.validate(movie) }
                     if let previewURL { try allowed.validate(previewURL) }
@@ -93,7 +96,8 @@ extension Session {
             if command.action == "preview", let url = command.movie {
                 do {
                     let scope = try command.roots.map { try MediaScope(paths: $0) }
-                    watch(url, seconds: command.seconds, scope: scope, edit: command.edit)
+                    watch(url, seconds: command.seconds, scope: scope, edit: command.edit,
+                          allowProjects: command.allowProjects == true)
                 } catch { return State(error: String(describing: error)) }
             } else if let url = command.movie {
                 guard url.isFileURL, FileManager.default.isReadableFile(atPath: url.path) else {
@@ -118,11 +122,11 @@ extension Session {
         }
         return State(movie: movie?.path, seconds: command.seconds ?? now, playing: player.rate != 0,
                      notes: notes.count, editing: point != nil, preview: previewURL?.path,
-                     revision: previewURL == nil ? nil : revision, previewError: previewError)
+                     revision: previewURL == nil ? nil : revision, previewError: previewError, rendering: rendering)
     }
 }
 
-func review(_ args: [String], scope: MediaScope? = nil) async throws -> String {
+func review(_ args: [String], scope: MediaScope? = nil, allowProjects: Bool = false) async throws -> String {
     var command = Command(action: args[0], roots: scope?.roots.map(\.path))
     var timeout = 0.0
     switch args[0] {
@@ -146,6 +150,7 @@ func review(_ args: [String], scope: MediaScope? = nil) async throws -> String {
         try scope?.validate(url)
         guard FileManager.default.isReadableFile(atPath: url.path) else { throw Failure("Unreadable recipe") }
         command.movie = url
+        command.allowProjects = allowProjects
         if args.count >= 3 { command.seconds = try position(args[2]) }
         if args.count == 4 { command.edit = args[3] }
     case "notes", "review":
@@ -220,15 +225,24 @@ func review(_ args: [String], scope: MediaScope? = nil) async throws -> String {
         try await Task.sleep(for: .milliseconds(400))
     } while true
     if command.action == "preview" {
-        for _ in 0..<100 {
+        let start = ContinuousClock.now
+        var rendered = false
+        while true {
             try await Task.sleep(for: .milliseconds(50))
             let response = try await review(["status"], scope: scope)
             let current = try JSONDecoder().decode(State.self, from: Data(response.utf8))
             guard current.preview == command.movie?.path else { throw Failure("Preview was replaced") }
             if let error = current.previewError { throw Failure(error) }
             if (current.revision ?? 0) > 0 { return response }
+            // Graphics can take minutes. The window keeps rendering after this returns.
+            let elapsed = start.duration(to: .now)
+            if current.rendering != nil { rendered = true }
+            if rendered {
+                if elapsed > .seconds(120) { return response }
+            } else if elapsed > .seconds(5) {
+                throw Failure("Preview not ready. Check status for the current revision.")
+            }
         }
-        throw Failure("Preview not ready. Check status for the current revision.")
     }
     return String(decoding: bytes as Data, as: UTF8.self)
 }

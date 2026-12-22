@@ -23,8 +23,22 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol {
 // compositor can clip HLG highlights even when the file carries correct tags.
 // PQ LUTs need the original signal. Let AVFoundation continue normalizing
 // mixed SDR sources in the standard compositor.
-final class SignalCompositor: Compositor {
+class SignalCompositor: Compositor {
     override var canConformColorOfSourceFrames: Bool { true }
+}
+
+// Footage stays in 10-bit 4:2:0. Offering a second format with alpha lets
+// AVFoundation use it for the transparent tracks only.
+private let transparentFormats: [String: any Sendable] = [
+    kCVPixelBufferPixelFormatTypeKey as String: [kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                                                 kCVPixelFormatType_64RGBAHalf],
+    kCVPixelBufferMetalCompatibilityKey as String: true
+]
+final class TransparentCompositor: Compositor {
+    override var sourcePixelBufferAttributes: [String: any Sendable]? { transparentFormats }
+}
+final class TransparentSignalCompositor: SignalCompositor {
+    override var sourcePixelBufferAttributes: [String: any Sendable]? { transparentFormats }
 }
 
 class Compositor: NSObject, AVVideoCompositing {

@@ -8,11 +8,14 @@ struct VideoLayer {
     let orientation: CGAffineTransform
     let mapper: ToneMapper?
     let audio: MixInput?
+    let transparent: Bool
+    /// Standard color placed on an HDR timeline.
+    let graded: Bool
 
     init(_ layer: Layer, in composition: AVMutableComposition, root: URL,
          duration: Double, mode: Mode) async throws {
-        guard let file = layer.file, !file.isEmpty else { throw Failure("Missing overlay video") }
-        let url = root.appendingPathComponent(file)
+        guard let file = layer.project ?? layer.file, !file.isEmpty else { throw Failure("Missing overlay video") }
+        let url = layer.rendered ?? root.appendingPathComponent(file)
         try require(FileManager.default.isReadableFile(atPath: url.path), "Cannot read overlay video: \(file)")
         let source = AVURLAsset(url: url,
                                 options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
@@ -22,11 +25,15 @@ struct VideoLayer {
         let available = try await track.load(.timeRange)
         let range = try layer.videoRange(duration: duration, available: available.duration.seconds)
         let transferFunction = try await transfer(track)
-        try require(mode != .sdr2020, "SDR 2020 supports still overlays only")
-        if mode == .hlg || mode == .pq {
+        let hdr = isHDR(transferFunction)
+        try require(mode != .sdr2020 || !hdr, "SDR 2020 needs SDR overlays")
+        if hdr && (mode == .hlg || mode == .pq) {
             let expected = mode == .hlg ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_SMPTE_ST_2084_PQ
             try require(transferFunction == expected, "HDR overlay must match output transfer")
         }
+        graded = !hdr && (mode == .hlg || mode == .pq)
+        transparent = try await track.load(.mediaCharacteristics).contains(.containsAlphaChannel)
+        try require(!transparent || !hdr, "Transparent overlays need standard color")
         if mode == .sdr && isHDR(transferFunction) {
             mapper = try await ToneMapper(size: track.load(.naturalSize))
         } else {
@@ -59,14 +66,17 @@ struct VideoLayer {
                          duration: sourceRange.duration.seconds)
     }
 
-    func frame(_ request: AVAsynchronousVideoCompositionRequest, sdr: Bool) throws -> CIImage {
+    /// `managed` lets Core Image convert the overlay from its own color tags.
+    func frame(_ request: AVAsynchronousVideoCompositionRequest, managed: Bool, white: Cube?) throws -> CIImage {
         guard let source = request.sourceFrame(byTrackID: id) else {
             throw Failure("Missing overlay frame at \(request.compositionTime.seconds)")
         }
         var options: [CIImageOption: Any] = [:]
-        if !sdr { options[.colorSpace] = NSNull() }
+        if !managed { options[.colorSpace] = NSNull() }
         if mapper != nil { options[.colorSpace] = colorSpace(for: .sdr) }
         let buffer = try mapper?.convert(source) ?? source
-        return CIImage(cvPixelBuffer: buffer, options: options).transformed(by: orientation)
+        var image = CIImage(cvPixelBuffer: buffer, options: options)
+        if let white, graded { image = image.applying(white) }
+        return image.transformed(by: orientation)
     }
 }

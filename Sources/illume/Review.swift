@@ -23,6 +23,7 @@ struct Note: Codable, Identifiable {
     var reply: String?
     var strokes: [NoteStroke]?
     var drawingTime: Double?
+    var graphics: [GraphicReference]?
 
     var token: UUID { revision ?? id }
 }
@@ -75,6 +76,8 @@ final class Session: ObservableObject {
     var previewURL: URL?
     @Published var revision = 0
     var previewError: String?
+    @Published var rendering: String?
+    var graphics = [PlacedGraphic]()
     private var resume = false
     private var durationObservation: AnyCancellable?
     private var token: Any?
@@ -135,28 +138,52 @@ final class Session: ObservableObject {
         panel.allowedContentTypes = [.movie, .json]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         if url.pathExtension.lowercased() == "json" {
-            watch(url, seconds: nil, scope: nil, edit: nil)
+            guard let allowed = confirmProjects(url) else { return }
+            watch(url, seconds: nil, scope: nil, edit: nil, allowProjects: allowed)
         } else {
             open(url)
         }
     }
 
-    func watch(_ url: URL, seconds: Double?, scope: MediaScope?, edit: String?) {
+    /// Returns nil when the user cancels. Projects run code, so opening a recipe is not enough.
+    private func confirmProjects(_ url: URL) -> Bool? {
+        guard let projects = try? Preview.projects(in: url), !projects.isEmpty else { return false }
+        let alert = NSAlert()
+        alert.messageText = "Run this recipe’s graphics projects?"
+        alert.informativeText = "To show their graphics, Illume runs code from:\n\n" + projects.joined(separator: "\n")
+            + "\n\nAllow this only if you trust them. It applies until you open something else."
+        alert.addButton(withTitle: "Allow")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn ? true : nil
+    }
+
+    private func showRendering(_ project: String) {
+        rendering = project
+        message = "Rendering \(project)…"
+    }
+
+    func watch(_ url: URL, seconds: Double?, scope: MediaScope?, edit: String?, allowProjects: Bool = false) {
         watcher?.cancel()
+        rendering = nil
         previewURL = url
         previewError = nil
         revision = 0
         watcher = Task { [weak self] in
-            var previous: Date?
+            let access = GraphicsAccess(allowed: allowProjects) { [weak self] project in
+                guard !Task.isCancelled else { return }
+                await self?.showRendering(project)
+            }
+            var previous: String?
             while !Task.isCancelled {
-                var attempted: Date?
+                var attempted: String?
                 do {
                     try scope?.validate(url, sidecar: true)
-                    let date = try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
-                    if previous == nil || date != previous {
-                        attempted = date
-                        let preview = try await Preview(url, scope: scope, edit: edit)
+                    let version = try await Preview.version(of: url, scope: scope, edit: edit)
+                    if version != previous {
+                        attempted = version
+                        let preview = try await Preview(url, scope: scope, edit: edit, graphics: access)
                         guard !Task.isCancelled, let self else { return }
+                        self.rendering = nil
                         if self.point == nil && self.anchor == nil {
                             let initial = self.revision == 0
                             let resume = !initial && self.player.rate != 0
@@ -176,14 +203,16 @@ final class Session: ObservableObject {
                             guard !Task.isCancelled else { return }
                             if let error = self.player.currentItem?.error { throw error }
                             if landed && resume && self.point == nil { self.player.play() }
+                            self.graphics = preview.graphics
                             self.revision += 1
                             self.previewError = nil
                             self.message = ""
-                            previous = date
+                            previous = version
                         }
                     }
                 } catch {
                     guard !Task.isCancelled else { return }
+                    self?.rendering = nil
                     self?.previewError = String(describing: error)
                     self?.message = "Preview failed. " + String(describing: error)
                     previous = attempted
@@ -222,6 +251,8 @@ final class Session: ObservableObject {
                 watcher = nil
                 previewURL = nil
                 previewError = nil
+                rendering = nil
+                graphics = []
                 revision = 0
             }
             if movie != url {
@@ -303,10 +334,12 @@ final class Session: ObservableObject {
         guard !text.isEmpty, let point, let url = sidecar else { return }
         let start = min(anchor ?? point, point)
         let end = anchor.map { max($0, point) }
+        let visible = graphics.visible(from: start, to: end, drawing: strokes.bounds)
         let note = Note(id: editing ?? UUID(), time: start, end: end,
                         sourceTime: originalTime(start), sourceEnd: end.map(originalTime), text: text, revision: UUID(),
                         strokes: strokes.isEmpty ? nil : strokes,
-                        drawingTime: strokes.isEmpty ? nil : now)
+                        drawingTime: strokes.isEmpty ? nil : now,
+                        graphics: visible.isEmpty ? nil : visible)
         let updated = (notes.filter { $0.id != note.id } + [note]).sorted { $0.time < $1.time }
         do {
             try persist(updated, at: url)
@@ -757,6 +790,11 @@ struct ReviewWindow: View {
             if let strokes = note.strokes, !strokes.isEmpty {
                 Label("Drawing · " + String(strokes.count) + (strokes.count == 1 ? " stroke" : " strokes"), systemImage: "pencil.tip")
                     .font(.callout).foregroundStyle(.yellow)
+            }
+            ForEach(note.graphics ?? [], id: \.layer) { graphic in
+                Label((graphic.composition ?? graphic.project) + " · " + stamp(graphic.seconds), systemImage: "square.stack.3d.up")
+                    .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    .help("\(graphic.project), \(stamp(graphic.seconds)) into the graphic")
             }
             if session.workingToken == note.token {
                 Label("Received · awaiting reply", systemImage: "sparkles").foregroundStyle(.yellow)
