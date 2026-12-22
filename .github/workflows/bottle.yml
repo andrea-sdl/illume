@@ -1,0 +1,57 @@
+name: Bottle
+on:
+  push:
+    paths:
+      - 'Formula/**'
+      - '.github/workflows/bottle.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FORMULA: andrea-sdl/illume/illume
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+jobs:
+  bottle:
+    # Homebrew also installs this bottle on newer macOS versions, never on older ones.
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Let Homebrew clone the source while the repository is private
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: git config --global url."https://x-access-token:${GH_TOKEN}@github.com/andrea-sdl/".insteadOf "https://github.com/andrea-sdl/"
+      - name: Tap this commit
+        run: |
+          brew update
+          brew tap andrea-sdl/illume "$GITHUB_WORKSPACE"
+          brew trust --formula "$FORMULA"
+      - name: Build the bottle
+        run: |
+          set -eu
+          brew install --build-bottle "$FORMULA"
+          mkdir "$RUNNER_TEMP/bottle"
+          cd "$RUNNER_TEMP/bottle"
+          version="$(brew list --versions illume | cut -d' ' -f2)"
+          brew bottle --json --no-rebuild \
+            --root-url="https://github.com/andrea-sdl/illume/releases/download/v$version" "$FORMULA"
+          # brew bottle writes name--version, but Homebrew downloads name-version.
+          for file in illume--*.tar.gz; do mv "$file" "${file/--/-}"; done
+      - name: Install and test the bottle without Xcode
+        run: |
+          set -eu
+          brew uninstall illume
+          sudo xcode-select --switch /Library/Developer/CommandLineTools
+          sudo mkdir /Applications/hidden
+          sudo mv /Applications/Xcode*.app /Applications/hidden/
+          if xcodebuild -version; then echo 'Xcode is still available'; exit 1; fi
+          brew install "$RUNNER_TEMP"/bottle/illume-*.tar.gz
+          brew test "$FORMULA"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bottle
+          path: ${{ runner.temp }}/bottle/
+          if-no-files-found: error
