@@ -1,6 +1,6 @@
 # Release history
 
-## Unreleased
+## 0.5.0
 
 - Shrink a movie to 720p or 1080p HEVC with `illume convert`. Upright movies stay upright,
   smaller ones keep their size, and HDR and 10-bit color are kept.
