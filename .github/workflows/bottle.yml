@@ -48,6 +48,8 @@ jobs:
           sudo mkdir /Applications/hidden
           sudo mv /Applications/Xcode*.app /Applications/hidden/
           if xcodebuild -version; then echo 'Xcode is still available'; exit 1; fi
+          # brew uninstall also removed the trust entry.
+          brew trust --formula "$FORMULA"
           brew install "$RUNNER_TEMP"/bottle/illume-*.tar.gz
           brew test "$FORMULA"
       - uses: actions/upload-artifact@v4
