@@ -52,6 +52,11 @@ def integration(movie):
         tool("voices", movie=str(source), output=str(centered))
         assert centered.stat().st_size > 44
         tool("voices", fail=True, movie=str(source), output=str(centered))
+        isolated = root / "isolated.wav"
+        tool("isolate", fail=True, movie=str(source), output=str(isolated), strength=101)
+        assert not isolated.exists()
+        tool("isolate", movie=str(source), output=str(isolated), strength=80)
+        assert isolated.stat().st_size > 44
         plan = root / "plan.json"
         tool("pauses", movie=str(source), output=str(plan))
         assert "clips" in json.loads(plan.read_text())
@@ -149,7 +154,7 @@ try:
     send({"method": "notifications/initialized"})
     assert rpc("ping")["result"] == {}
     assert {t["name"] for t in rpc("tools/list")["result"]["tools"]} == {
-        "review", "play", "pause", "status", "seek", "notes", "reply", "wait_notes", "pauses", "render", "voices", "frame", "preview"}
+        "review", "play", "pause", "status", "seek", "notes", "reply", "wait_notes", "pauses", "render", "voices", "isolate", "frame", "preview"}
     assert rpc("tools/call", name="invalid")["error"]["code"] == -32602
     tool("seek", fail=True, seconds=True)
     tool("seek", fail=True, seconds=-1)

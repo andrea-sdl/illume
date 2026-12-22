@@ -1,7 +1,7 @@
-"""Measure the two decoded tones from the real Illume CLI. FFmpeg is test-only."""
+"""Measure mixed tones and isolated speech from the real Illume CLI. FFmpeg is test-only."""
 from array import array
 import json
-from math import cos, sin, hypot, pi
+from math import cos, sin, hypot, log10, pi
 from pathlib import Path
 import subprocess
 import sys
@@ -57,6 +57,55 @@ def verify(binary, folder):
         raise ValueError("Unexpected main level")
 
 
+def decode(path, *filters):
+    return array("f", subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", path, "-vn", *filters, "-ar", "48000", "-f", "f32le", "-"]))
+
+
+def level(samples, start, end):
+    section = samples[round(start*48000):round(end*48000)]
+    return 10*log10(sum(x*x for x in section)/len(section) + 1e-12)
+
+
+def verify_isolation(binary, folder):
+    """Speech over noise in a movie whose sound starts late and ends before the picture."""
+    subprocess.run(["say", "-o", folder/"speech.aiff", "Please listen carefully to every word in this recording."], check=True)
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=8",
+        "-itsoffset", "0.5", "-i", folder/"speech.aiff",
+        "-itsoffset", "0.5", "-f", "lavfi", "-i", "anoisesrc=color=pink:r=48000:a=0.1:seed=3:d=6.5",
+        "-filter_complex", "[1]aresample=48000,adelay=1000,apad=whole_dur=6.5[v];[v][2]amix=inputs=2:normalize=0,aformat=channel_layouts=stereo[a]",
+        "-map", "0:v", "-map", "[a]", "-c:v", "libx264", "-c:a", "aac", "-b:a", "192k", folder/"noisy.mov"
+    ], check=True)
+    results = {}
+    for strength in [0, 100]:
+        path = folder/f"isolated-{strength}.wav"
+        subprocess.run([binary, "isolate", folder/"noisy.mov", path, str(strength)], check=True)
+        assert subprocess.run([binary, "isolate", folder/"noisy.mov", path], capture_output=True).returncode != 0
+        results[strength] = decode(path, "-af", "pan=mono|c0=c0")
+        if abs(len(results[strength])/48000 - 8) > 0.001:
+            raise ValueError("Isolated voice must cover the whole movie")
+    before, after = results[0], results[100]
+    # Strength 0 returns the input, so any difference in position is a sync error.
+    source = decode(folder/"noisy.mov", "-af", "aresample=async=1:first_pts=0,pan=mono|c0=0.5*c0+0.5*c1")
+    middle = source[96000:120000]
+    def similarity(offset):
+        return sum(x*y for x, y in zip(middle[::4], before[96000+offset:120000+offset:4]))
+    lag = max(range(-240, 241), key=similarity)
+    noise = level(after, 0.7, 1.3) - level(before, 0.7, 1.3)
+    voice = level(after, 1.8, 3.8) - level(before, 1.8, 3.8)
+    print(f"Isolation lag {lag} samples, noise {noise:.1f} dB, voice {voice:.1f} dB")
+    if abs(lag) > 48 or noise > -20 or abs(voice) > 2:
+        raise ValueError("Unexpected voice isolation")
+    (folder/"clean.json").write_text(json.dumps({"mode": "sdr", "layout": "landscape", "clips": [
+        {"file": "noisy.mov", "soundtrack": "isolated-100.wav"}]}))
+    subprocess.run([binary, folder/"clean.json", folder/"clean.mov"], check=True)
+    exported = decode(folder/"clean.mov", "-af", "pan=mono|c0=c0")
+    if abs(level(exported, 1.8, 3.8) - level(after, 1.8, 3.8)) > 1 or level(exported, 0.7, 1.3) > level(before, 0.7, 1.3) - 20:
+        raise ValueError("Export did not use the isolated voice")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         verify(Path(sys.argv[1]).resolve(), Path(folder))
+        verify_isolation(Path(sys.argv[1]).resolve(), Path(folder))

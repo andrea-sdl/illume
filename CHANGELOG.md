@@ -1,5 +1,9 @@
 # Release history
 
+## 0.4.0
+
+- Isolate the voice from noise and echo with the model built into macOS, over the CLI or MCP.
+
 ## 0.3.2
 
 - Preserve intermediate points when a freehand drag ends.

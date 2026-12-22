@@ -298,6 +298,12 @@ Il test cambia il filmato nella finestra attiva e avvia l'audio per un secondo.
 - `illume voices input.mov voci.wav` centra due microfoni stereo con la media
   dei canali in un nuovo WAV stereo a 24 bit. Controlla la fase prima della
   consegna. Per l'equivalente MCP usa `voices` con `movie` e `output`.
+- `illume isolate input.mov pulito.wav` tiene la voce e riduce rumore ed eco
+  con il modello incluso in macOS 15 o successivo, senza download né invii.
+  Aggiungi un'intensità da 0 a 100 per lasciare un po' di ambiente, per esempio
+  `illume isolate input.mov pulito.wav 80`. Il risultato è stereo centrato.
+  Toglie anche la musica. Ascolta che non manchino parole prima della consegna.
+  Per l'equivalente MCP usa `isolate` con `movie`, `output` e `strength` facoltativo.
 - Aggiungi `"soundtrack":"voci.wav"` a ciascuna clip per sostituire l'audio.
   I tempi di taglio si applicano anche al file esterno, che deve partire
   dall'inizio della ripresa e coprire tutto il taglio.

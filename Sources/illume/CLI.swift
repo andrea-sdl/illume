@@ -2,7 +2,7 @@ import AppKit
 import LumeKit
 
 @main struct CLI {
-    static let version = "0.3.2"
+    static let version = "0.4.0"
 
     @MainActor static func main() async {
         let args = CommandLine.arguments
@@ -59,6 +59,7 @@ import LumeKit
                 \(command) reply movie-or-recipe token "response"
                 \(command) project.json output.mov|output.m4a
                 \(command) voices movie.mov centered.wav
+                \(command) isolate movie.mov clean.wav [strength]  (keep the voice, 0 to 100)
                 \(command) pauses movie.mov recipe.json [thresholdDB minimumSeconds retainedSeconds]
                 \(command) mcp [--root directory]
                 \(command) --version
@@ -67,6 +68,13 @@ import LumeKit
             case "voices":
                 guard args.count == 4 else { throw Failure("\(command) voices input centered.wav") }
                 try await centerVoices(URL(fileURLWithPath: args[2]), to: URL(fileURLWithPath: args[3]))
+                return
+            case "isolate":
+                let strength = args.count == 5 ? Double(args[4]) : 100
+                guard (4...5).contains(args.count), let strength else {
+                    throw Failure("\(command) isolate input clean.wav [strength]")
+                }
+                try await isolateVoice(URL(fileURLWithPath: args[2]), to: URL(fileURLWithPath: args[3]), strength: strength)
                 return
             case "pauses":
                 let values = args.dropFirst(4).compactMap(Double.init)

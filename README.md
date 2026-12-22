@@ -241,6 +241,12 @@ are for framing and timing. Use the player for sound and HDR review.
 - `illume voices input.mov centered.wav` averages two microphones into stereo.
   Listen for phase cancellation. Set a clip's `soundtrack` to an aligned audio
   file to apply its source-relative cuts to that recording.
+- `illume isolate input.mov clean.wav` keeps the voice and reduces noise and
+  echo with the model built into macOS 15 or newer. Nothing is downloaded or
+  uploaded. Set `"soundtrack":"clean.wav"` on every clip that uses the movie.
+  Add a strength from 0 to 100 to keep some of the room, as in
+  `illume isolate input.mov clean.wav 80`. The result is centered stereo.
+  It also removes music. Listen for lost words before delivery.
 - Use `"layout":"reel","followSpeakers":true` for two seated speakers.
   Vision estimates mouth movement. For corrections, replace followSpeakers with
   `"shots":[{"time":0,"center":0.3},{"time":3,"center":0.7}]`.
@@ -271,7 +277,7 @@ codex mcp add illume -- "$(command -v illume)" mcp --root "$PWD"
 Other clients can run the same binary with arguments `mcp --root DIRECTORY`.
 Repeat `--root` for additional directories. The default is the current directory.
 Use absolute paths for MCP arguments. The tools are `preview`, `frame`, `review`, `status`,
-`play`, `pause`, `seek`, `notes`, `wait_notes`, `reply`, `voices`, `pauses` and `render`.
+`play`, `pause`, `seek`, `notes`, `wait_notes`, `reply`, `voices`, `isolate`, `pauses` and `render`.
 Call `frame` with `recipe`, `seconds` and optionally an `edit` object to
 receive an image. Repeat with the same timestamp and a different edit to
 compare. Pass the same arguments to `preview` to show the change locally.

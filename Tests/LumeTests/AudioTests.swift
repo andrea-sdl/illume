@@ -54,6 +54,30 @@ final class AudioTests: XCTestCase {
         XCTAssertEqual(CutMatcher.difference([], [255]), 1)
     }
 
+    func testIsolationRejectsInvalidStrengthAndExistingOutput() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let input = folder.appendingPathComponent("input.wav")
+        let existing = folder.appendingPathComponent("existing.wav")
+        try Data("keep".utf8).write(to: existing)
+        func failure(_ output: String, _ strength: Double) async -> String? {
+            do {
+                try await isolateVoice(input, to: folder.appendingPathComponent(output), strength: strength)
+                return nil
+            } catch { return String(describing: error) }
+        }
+        for strength in [-1, 101, Double.nan] {
+            let message = await failure("new.wav", strength)
+            XCTAssertEqual(message, "Expected a strength from 0 to 100")
+        }
+        for output in ["existing.wav", "new.mp3"] {
+            let message = await failure(output, 100)
+            XCTAssertEqual(message, "Expected new WAV file")
+        }
+        XCTAssertEqual(try Data(contentsOf: existing), Data("keep".utf8))
+    }
+
     func testMutedByDefaultAndCopyRequiresUnchangedAudio() throws {
         let decoder = JSONDecoder()
         let overlay = try decoder.decode(Layer.self, from: Data(#"{"style":"video"}"#.utf8))
