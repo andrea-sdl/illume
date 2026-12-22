@@ -238,6 +238,12 @@ are for framing and timing. Use the player for sound and HDR review.
 
 ## Production recipes
 
+- `illume convert input.mov smaller.mp4 720` re-encodes a whole movie as HEVC
+  that fits 1280 × 720, or 720 × 1280 when upright. Use `1080` for a larger
+  copy. Smaller movies keep their size. Add a quality from 0 to 1, as in
+  `illume convert input.mov smaller.mp4 1080 0.65`. The default is 0.6.
+  AAC audio is copied and other audio becomes stereo AAC. HDR and 10-bit
+  color are kept. MKV and WebM files are not supported.
 - `illume voices input.mov centered.wav` averages two microphones into stereo.
   Listen for phase cancellation. Set a clip's `soundtrack` to an aligned audio
   file to apply its source-relative cuts to that recording.

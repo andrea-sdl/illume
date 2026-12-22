@@ -33,12 +33,18 @@ func writeMain10(_ asset: AVComposition, composition: AVVideoComposition,
             AVSampleRateKey: 48000, AVEncoderBitRateKey: 256000])
         pairs.append((audio,aac))
     }
+    try await transcode(pairs, from: reader, to: writer, duration: asset.duration)
+}
+
+func transcode(_ streams: [(AVAssetReaderOutput, AVAssetWriterInput)], from reader: AVAssetReader,
+               to writer: AVAssetWriter, duration: CMTime) async throws {
+    var pairs = streams
     for (source,target) in pairs {
-        guard reader.canAdd(source), writer.canAdd(target) else { throw Failure("Unsupported Main10 configuration") }
+        guard reader.canAdd(source), writer.canAdd(target) else { throw Failure("Unsupported encoder configuration") }
         reader.add(source)
         writer.add(target)
     }
-    guard writer.startWriting() else { throw writer.error ?? Failure("Cannot initialize Main10 encoder") }
+    guard writer.startWriting() else { throw writer.error ?? Failure("Cannot initialize encoder") }
     writer.startSession(atSourceTime: .zero)
     guard reader.startReading() else {
         writer.cancelWriting()
@@ -47,7 +53,7 @@ func writeMain10(_ asset: AVComposition, composition: AVVideoComposition,
     do {
         while !pairs.isEmpty {
             try Task.checkCancellation()
-            guard writer.status == .writing else { throw writer.error ?? Failure("Main10 encoder stopped") }
+            guard writer.status == .writing else { throw writer.error ?? Failure("Encoder stopped") }
             var progressed = false
             for index in pairs.indices.reversed() {
                 let (source,target) = pairs[index]
@@ -65,10 +71,10 @@ func writeMain10(_ asset: AVComposition, composition: AVVideoComposition,
             }
             if !progressed { try await Task.sleep(for: .milliseconds(2)) }
         }
-        try require(reader.status == .completed, "Incomplete Main10 read")
-        writer.endSession(atSourceTime: asset.duration)
+        try require(reader.status == .completed, "Incomplete read")
+        writer.endSession(atSourceTime: duration)
         await writer.finishWriting()
-        guard writer.status == .completed else { throw writer.error ?? Failure("Incomplete Main10 write") }
+        guard writer.status == .completed else { throw writer.error ?? Failure("Incomplete write") }
     } catch {
         reader.cancelReading()
         writer.cancelWriting()

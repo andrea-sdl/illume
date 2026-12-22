@@ -1,5 +1,10 @@
 # Release history
 
+## Unreleased
+
+- Shrink a movie to 720p or 1080p HEVC with `illume convert`. Upright movies stay upright,
+  smaller ones keep their size, and HDR and 10-bit color are kept.
+
 ## 0.4.1
 
 - Keep the source brightness in SDR exports and preview frames. Shadows and midtones came out lighter.

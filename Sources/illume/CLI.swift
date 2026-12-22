@@ -60,6 +60,7 @@ import LumeKit
                 \(command) project.json output.mov|output.m4a
                 \(command) voices movie.mov centered.wav
                 \(command) isolate movie.mov clean.wav [strength]  (keep the voice, 0 to 100)
+                \(command) convert movie.mov smaller.mp4 720|1080 [quality]  (HEVC, quality 0 to 1)
                 \(command) pauses movie.mov recipe.json [thresholdDB minimumSeconds retainedSeconds]
                 \(command) mcp [--root directory]
                 \(command) --version
@@ -75,6 +76,16 @@ import LumeKit
                     throw Failure("\(command) isolate input clean.wav [strength]")
                 }
                 try await isolateVoice(URL(fileURLWithPath: args[2]), to: URL(fileURLWithPath: args[3]), strength: strength)
+                return
+            case "convert":
+                let quality = args.count == 6 ? Double(args[5]) : 0.6
+                guard (5...6).contains(args.count), let shortSide = Int(args[4]), let quality else {
+                    throw Failure("\(command) convert movie.mov smaller.mp4 720|1080 [quality]")
+                }
+                let start = ProcessInfo.processInfo.systemUptime
+                let length = try await convert(URL(fileURLWithPath: args[2]), to: URL(fileURLWithPath: args[3]),
+                                               shortSide: shortSide, quality: quality)
+                print(length / (ProcessInfo.processInfo.systemUptime - start))
                 return
             case "pauses":
                 let values = args.dropFirst(4).compactMap(Double.init)
