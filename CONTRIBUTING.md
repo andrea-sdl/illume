@@ -40,3 +40,22 @@ commit. Keep the tag immutable. Verify the source checksum, install from a
 clean tap, run brew test, check upgrade and uninstall, then publish the release.
 Distribute source with any binaries. Sign and notarize prebuilt downloads
 before distributing them outside Homebrew.
+
+### Publish the bottle
+
+Pin the formula on a branch and delete the old `bottle do` block, which points
+to the previous version. Push the branch. The Bottle workflow builds the bottle
+on macOS 26, then installs and tests it with Xcode hidden. When it passes, run
+the following with the new version. Use a new directory for the download.
+
+```sh
+version=0.3.2
+gh run list --workflow bottle.yml --branch "$(git branch --show-current)"
+gh run download RUN_ID --name bottle --dir bottle
+gh release create "v$version" --verify-tag --title "Illume $version" bottle/*.tar.gz
+```
+
+Copy the `bottle do` block from the workflow log into Formula/illume.rb after
+`license`. Commit it and merge the branch. Merge only after the release is up,
+because Homebrew does not fall back to a source build when a download fails.
+Never replace a published bottle. Its checksum is in the formula.

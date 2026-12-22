@@ -8,11 +8,9 @@ The Swift package has no third-party dependencies. [Guida italiana](README.it.md
 
 ## Install on macOS
 
-Use Apple Silicon and Xcode 26 or newer with the macOS 26 SDK to build all
-three commands. The base deployment target is macOS 14. Optical flow needs
-15.4 or newer and motion estimation needs 26. The supported Homebrew build
-targets macOS 26 or newer. Rendering needs a Metal device. The player needs
-a logged-in graphical session.
+Homebrew installs a prebuilt bottle on Apple Silicon with macOS 26 or newer.
+You do not need Xcode. Rendering needs a Metal device. The player needs a
+logged-in graphical session.
 
 The main branch doubles as a Homebrew tap. While the repository is private,
 you need Git read access and working GitHub credentials for both the tap and the source. Review Formula/illume.rb before trusting it.
@@ -29,8 +27,10 @@ The executable is `illume`. Homebrew's `lume` command belongs to a different
 project. To remove Illume, run `brew uninstall illume` and
 `brew untap andrea-sdl/illume`. This leaves your media and notes in place.
 
-To build from a checkout, run `swift build -c release` and add
-`"$PWD/.build/release"` to PATH for the current shell.
+To build from a checkout, use Xcode 26 or newer with the macOS 26 SDK. Run
+`swift build -c release` and add `"$PWD/.build/release"` to PATH for the
+current shell. The base deployment target is macOS 14. Optical flow needs
+15.4 or newer and motion estimation needs 26.
 
 ## Make a first edit
 
