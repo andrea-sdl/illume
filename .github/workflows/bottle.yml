@@ -1,6 +1,8 @@
 name: Bottle
 on:
   push:
+    # GitHub ignores path filters for tags, so a tag would build the previous version.
+    branches: ['**']
     paths:
       - 'Formula/**'
       - '.github/workflows/bottle.yml'
