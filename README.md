@@ -23,7 +23,7 @@ The Swift package has no third-party dependencies. [Guida italiana](README.it.md
 - **A small install.** 1.2 MB to download, about 3 MB installed, with no
   third-party libraries.
 
-[Review a cut with Astra](#review-a-cut-with-astra) · [Connect an agent](#connect-an-agent) · [Try the example](Examples/TalkingHead/README.md#try-a-feedback-round)
+[Review a cut with your agent](#review-a-cut-with-your-agent) · [Connect an agent](#connect-an-agent) · [Try the example](Examples/TalkingHead/README.md#try-a-feedback-round)
 
 ## Install on macOS
 
@@ -41,8 +41,7 @@ brew install andrea-sdl/illume/illume
 illume --version
 ```
 
-The executable is `illume`. Homebrew's `lume` command belongs to a different
-project. To remove Illume, run `brew uninstall illume` and
+To remove Illume, run `brew uninstall illume` and
 `brew untap andrea-sdl/illume`. This leaves your media and notes in place.
 
 To build from a checkout, use Xcode 26 or newer with the macOS 26 SDK. Run
@@ -82,11 +81,11 @@ to read JSON. To propose silence cuts, run
 `illume pauses result.mov result.pauses.json` and reopen the film. Review the
 markers before rendering the recipe. A quiet section may be intentional.
 
-## Review a cut with Astra
+## Review a cut with your agent
 
 ![Illume live preview with a point note, a range and Copy for AI](Examples/TalkingHead/review.png)
 
-Astra is the editing agent in this example. **Return saves your note locally.**
+**Return saves your note locally.**
 An active agent with [MCP](#connect-an-agent) or CLI access can pick it up
 and reply inside Review. Illume cannot start a model or wake a closed chat.
 Your provider can receive whatever the agent reads.
@@ -95,7 +94,7 @@ Your provider can receive whatever the agent reads.
 
 Open the draft and ask once in your agent chat.
 
-> Astra, for five minutes, use wait_notes on reel.json in 15-second intervals.
+> For five minutes, use wait_notes on reel.json in 15-second intervals.
 > Repeat on timeout until the deadline. For each note, inspect the relevant
 > frames, show any change in a temporary preview, then use reply with the
 > returned token to tell me what changed. Leave the recipe and source alone.
@@ -130,15 +129,15 @@ clears its reply and invalidates the old token.
 Without agent access, use **Copy for AI** and paste the timestamped JSON into
 chat. Copying alone sends nothing.
 
-1. **Ask Astra to open the draft.** “Open the live recipe at 1.25 seconds.
-   Keep the source and my saved edit intact.” Astra runs
+1. **Ask your agent to open the draft.** “Open the live recipe at 1.25 seconds.
+   Keep the source and my saved edit intact.” The agent runs
    `illume preview reel.json 1.25`. The window shows the recipe name and
    the live revision. You can also use **⌘O** to open a recipe or a movie.
 2. **Leave feedback.** Press **N** to pause, type or use macOS Dictation,
    then press **Return**. Dictation saves text. For a range, press **I** at
    the start and **N** at the end. Click a note to jump back or the pencil
    to edit it. Finish the note or clear the range before asking for a refresh.
-3. **Send a chat instruction.** “Astra, read my notes on reel.json.
+3. **Send a chat instruction.** “Read my notes on reel.json.
    Show me the title change at 1.25 seconds. Keep the pause and the
    captions. Don't save or export yet.”
 4. **Compare and decide.** Ask “Show me the original again” or “Keep that
@@ -168,7 +167,7 @@ chat. Copying alone sends nothing.
 The numbers follow chronological order. Open the feedback panel to use
 its shortcuts. Mint dots mark points and bars mark ranges on the timeline.
 
-### What Astra reads and changes
+### What the agent reads and changes
 
 Use the [five-second example](Examples/TalkingHead/README.md#try-a-feedback-round)
 to reproduce this exchange. With a recipe open, the notes live beside it

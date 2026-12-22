@@ -339,9 +339,9 @@ ricontrolla i tempi delle note. Per disattivare un livello anche nel video
 esportato usa `"enabled":false`. I comandi `frame` e `stream` inviano
 fotogrammi su standard output. Vedi la [guida per gli agenti](README.md#sample-frames-for-an-agent).
 
-## Come dare indicazioni ad Astra
+## Come dare indicazioni al tuo agente
 
-Apri la ricetta con ⌘O o chiedi ad Astra di eseguire `illume preview reel.json 1.25`.
+Apri la ricetta con ⌘O o chiedi all’agente di eseguire `illume preview reel.json 1.25`.
 Fai clic sul video per mettere in pausa o riprendere. Premi N e trascina
 sul video per disegnare a mano libera. ⇧⌘U annulla l’ultimo tratto.
 Scrivi o detta la nota e premi Invio. Il disegno resta nella nota.
@@ -351,9 +351,9 @@ indica che ha ricevuto la nota negli ultimi 90 secondi e non ha ancora risposto.
 Illume non rileva attività recente. Per un intervallo premi prima I
 e poi N alla fine. Illume salva il testo in `reel.json.notes.json`. Il video
 esportato ha note separate. Per ricevere risposte nella finestra, lascia aperta
-la sessione e chiedi ad Astra di seguire la revisione.
+la sessione e chiedi all’agente di seguire la revisione.
 
-«Astra, per cinque minuti usa wait_notes su reel.json ogni 15 secondi.
+«Per cinque minuti usa wait_notes su reel.json ogni 15 secondi.
 Se scade il tempo di attesa, riprova entro i cinque minuti. Per ogni nota
 controlla i fotogrammi, mostrami la modifica in anteprima temporanea e usa
 reply con il token ricevuto. Fermati in caso di errore o pausa».
@@ -362,9 +362,9 @@ Anche le note precedenti senza risposta sono incluse. Con **Stop waiting**
 (⇧⌘L) sospendi lo scambio. Se modifichi una nota, la risposta viene rimossa.
 Illume non può riattivare una chat chiusa.
 
-In chat scrivi «Astra, leggi le note di reel.json. Fammi vedere la versione
+In chat scrivi «Leggi le note di reel.json. Fammi vedere la versione
 senza titolo a 1,25 secondi. Conserva i sottotitoli e la pausa. Non esportare».
-Astra può leggere le note con `illume notes reel.json` o tramite MCP. Se non
+L’agente può leggere le note con `illume notes reel.json` o tramite MCP. Se non
 ha accesso ai file, usa **Copy for AI** e incolla il testo in chat.
 [Prova l’esempio](Examples/TalkingHead/README.md#try-a-feedback-round).
 
