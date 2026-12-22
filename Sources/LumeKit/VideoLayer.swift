@@ -65,7 +65,7 @@ struct VideoLayer {
         }
         var options: [CIImageOption: Any] = [:]
         if !sdr { options[.colorSpace] = NSNull() }
-        if mapper != nil { options[.colorSpace] = CGColorSpace(name: CGColorSpace.itur_709) }
+        if mapper != nil { options[.colorSpace] = colorSpace(for: .sdr) }
         let buffer = try mapper?.convert(source) ?? source
         return CIImage(cvPixelBuffer: buffer, options: options).transformed(by: orientation)
     }

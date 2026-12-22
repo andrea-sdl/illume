@@ -1,5 +1,10 @@
 # Release history
 
+## 0.4.1
+
+- Keep the source brightness in SDR exports and preview frames. Shadows and midtones came out lighter.
+- Correct title and logo colors in `sdr2020`. Its review window no longer looks too dark.
+
 ## 0.4.0
 
 - Isolate the voice from noise and echo with the model built into macOS, over the CLI or MCP.

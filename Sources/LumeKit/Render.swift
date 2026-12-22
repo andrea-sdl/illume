@@ -104,14 +104,27 @@ private extension CIImage {
         return applyingFilter("CIColorMatrix",parameters:["inputAVector":CIVector(x:0,y:0,z:0,w:a)])
     }
 }
+// CGColorSpace.itur_709 and itur_2020 encode with gamma 2.4, but macOS decodes
+// frames carrying the matching SDR tags with gamma 1.96. Ask Core Video for the
+// space it assigns to those tags, or exports come out lighter than their source.
+func colorSpace(for mode: Mode) -> CGColorSpace? {
+    switch mode {
+    case .hlg: return CGColorSpace(name: CGColorSpace.itur_2100_HLG)
+    case .pq: return CGColorSpace(name: CGColorSpace.itur_2100_PQ)
+    default:
+        let wide = mode == .sdr2020
+        let tags: [CFString: CFString] = [
+            kCVImageBufferColorPrimariesKey: wide ? kCVImageBufferColorPrimaries_ITU_R_2020 : kCVImageBufferColorPrimaries_ITU_R_709_2,
+            kCVImageBufferTransferFunctionKey: wide ? kCVImageBufferTransferFunction_ITU_R_2020 : kCVImageBufferTransferFunction_ITU_R_709_2,
+            kCVImageBufferYCbCrMatrixKey: wide ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        ]
+        return CVImageBufferCreateColorSpaceFromAttachments(tags as CFDictionary)?.takeRetainedValue()
+    }
+}
 func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas: CGSize, toneMap: Bool) async throws -> (AVVideoComposition, [MixInput]) {
     guard let gpu = MTLCreateSystemDefaultDevice() else { throw Failure("Metal unavailable") }
     let sdr = spec.mode == .sdr
-    var spaceName = CGColorSpace.itur_709
-    if spec.mode == .sdr2020 { spaceName = CGColorSpace.itur_2020 }
-    if spec.mode == .hlg { spaceName = CGColorSpace.itur_2100_HLG }
-    if spec.mode == .pq { spaceName = CGColorSpace.itur_2100_PQ }
-    guard let space = CGColorSpace(name: spaceName),
+    guard let space = colorSpace(for: spec.mode),
           let linear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB),
           let track = asset.tracks(withMediaType: .video).first else { throw Failure("Missing render configuration") }
     let mapper = try toneMap ? ToneMapper(size: track.naturalSize) : nil
@@ -196,6 +209,11 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
             frame = image.alphaScaled(alpha).composited(over: frame)
         }
         ctx.render(frame, to: output, bounds: bounds, colorSpace: space)
+        // AVPlayer assumes gamma 2.4 for composited SDR frames without a color
+        // space, so the review window would look darker than the export.
+        if sdr || spec.mode == .sdr2020 {
+            CVBufferSetAttachment(output, kCVImageBufferCGColorSpaceKey, space, .shouldPropagate)
+        }
     }]
     video.renderSize = canvas
     video.sourceTrackIDForFrameTiming = kCMPersistentTrackID_Invalid
