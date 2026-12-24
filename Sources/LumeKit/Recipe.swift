@@ -11,15 +11,66 @@ func load<T: Decodable>(_ url: URL) throws -> T {
     try JSONDecoder().decode(T.self, from: Data(contentsOf: url))
 }
 enum Mode: String, Decodable { case copy, audio, sdr, sdr2020, hlg, pq }
+private let pictureTypes: Set = ["png", "jpg", "jpeg", "heic", "tif", "tiff", "webp"]
+
+/// Part of a movie, a picture, or a plain background when there is no file.
 struct Clip: Codable {
-    let file: String
-    let start, end: Double?
+    var file: String? = nil
+    var start, end: Double?
     var soundtrack: String? = nil
+    var duration: Double? = nil
+    var speed: Double? = nil
+    /// Seconds to keep the last frame on screen.
+    var hold: Double? = nil
+    var fit: Fit? = nil
+    var zooms: [Zoom]? = nil
+
+    enum Fit: String, Codable { case cover, contain }
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case file, start, end, soundtrack, duration, speed, hold, fit, zooms
+    }
+    static let fields = Fields(CodingKeys.self, nested: ["zooms": Zoom.fields])
+
+    var isPicture: Bool { file.map { pictureTypes.contains(($0 as NSString).pathExtension.lowercased()) } ?? false }
+    var isMovie: Bool { file != nil && !isPicture }
+
     func bounds(_ seconds: Double) throws -> Range<Double> {
         let a = start ?? 0, b = end ?? seconds
-        try require(a >= 0 && b <= seconds && b - a >= 0.0001, "Invalid cut in \(file)")
+        try require(a >= 0 && b <= seconds && b - a >= 0.0001,
+                    "Invalid cut in \(file ?? "clip"), which lasts \((seconds * 1000).rounded() / 1000) seconds")
         return a..<b
     }
+
+    func check(mode: Mode) throws {
+        if !isMovie {
+            try require(mode == .sdr, "Pictures and plain backgrounds need sdr mode")
+            try require((duration ?? 0) > 0, "A picture or a clip without a file needs a duration")
+            try require(start == nil && end == nil && soundtrack == nil && speed == nil && hold == nil,
+                        "start, end, soundtrack, speed and hold need a movie")
+            try require(file != nil || (fit == nil && zooms == nil), "fit and zooms need a file")
+        } else {
+            try require(duration == nil, "Set start and end on a movie instead of duration")
+        }
+        try checkSpeed(speed, hold: hold)
+        try require(mode != .copy || (speed == nil && hold == nil), "Speed and hold require rendering")
+        try require(![.copy, .audio].contains(mode) || zooms == nil, "Zooms require rendering")
+        try require(fit == nil || mode == .sdr, "fit needs sdr mode")
+    }
+}
+func checkSpeed(_ speed: Double?, hold: Double?) throws {
+    try require((0.1...10).contains(speed ?? 1), "Speed must be from 0.1 to 10")
+    try require((hold ?? 0) >= 0, "Invalid hold")
+}
+/// Music, a voice or a sound effect, placed on the final timeline.
+struct AudioTrack: Decodable {
+    let file: String
+    let start, end, sourceStart: Double?
+    let audio: AudioSettings?
+    /// Other tracks with ducking get quieter while this one plays.
+    let voice: Bool?
+
+    enum CodingKeys: String, CodingKey, CaseIterable { case file, start, end, sourceStart, audio, voice }
+    static let fields = Fields(CodingKeys.self, nested: ["audio": AudioSettings.fields])
 }
 struct Look: Decodable {
     enum Kind: String, Decodable { case gradient, text, image, video }
@@ -29,9 +80,15 @@ struct Look: Decodable {
     let direction: Direction?
     let centered, outline: Bool?
     let font, color: String?
+    /// Corner radius as a fraction of the frame height.
+    let radius: Double?
 
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case kind, x, y, width, height, opacity, size, direction, centered, outline, font, color, radius
+    }
+    static let fields = Fields(CodingKeys.self)
     static let fullFrame = Look(kind: .video, x: 0, y: 0, width: 1, height: 1, opacity: 1, size: nil,
-                                direction: nil, centered: nil, outline: nil, font: nil, color: nil)
+                                direction: nil, centered: nil, outline: nil, font: nil, color: nil, radius: nil)
 }
 struct Layer: Decodable {
     var enabled: Bool? = nil
@@ -49,15 +106,22 @@ struct Layer: Decodable {
     let start: Double?
     var end: Double?
     let fade, fadeOut: Double?
+    var speed: Double? = nil
+    /// Seconds at the end of the layer that show the last frame.
+    var hold: Double? = nil
+    var zooms: [Zoom]? = nil
 
-    private enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case enabled, style, project, composition, text, file, font, highlight, keyframes, sourceStart, audio
-        case start, end, fade, fadeOut
+        case start, end, fade, fadeOut, speed, hold, zooms
     }
+    static let fields = Fields(CodingKeys.self, nested: [
+        "keyframes": Keyframe.fields, "audio": AudioSettings.fields, "zooms": Zoom.fields])
 
     func check() throws {
         try require(style != nil || project != nil, "Layers need a style")
         try require(project == nil || file == nil, "Use project or file, not both")
+        try checkSpeed(speed, hold: hold)
         guard let composition else { return }
         try require(project != nil, "composition requires project")
         // The value becomes a command argument and a file inside the project.
@@ -67,9 +131,10 @@ struct Layer: Decodable {
 
     func videoRange(duration: Double, available: Double) throws -> Range<Double> {
         let offset = sourceStart ?? 0
-        let length = (end ?? duration) - (start ?? 0)
+        let shown = (end ?? duration) - (start ?? 0)
+        let length = (shown - (hold ?? 0)) * (speed ?? 1)
         try require(offset >= 0 && length > 0 && offset + length <= available + 0.000001,
-                    "Video overlay exceeds source: \(project ?? file ?? "")")
+                    "Video overlay exceeds source: \(project ?? file ?? ""). Use an earlier end, or hold to keep the last frame")
         return offset..<(offset + length)
     }
 
@@ -84,7 +149,7 @@ struct Layer: Decodable {
         return opacity
     }
 }
-struct Recipe: Decodable {
+struct Recipe: Checked {
     var mode: Mode
     enum Layout: String, Decodable { case landscape, reel }
     let layout: Layout?
@@ -107,16 +172,33 @@ struct Recipe: Decodable {
     let audio: AudioSettings?
     let styles, lut: String?
     var layers: [Layer]?
+    var audioTracks: [AudioTrack]? = nil
+    /// Fills everything that clips leave empty.
+    var background: String? = nil
     let fps: Int?
+
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case mode, layout, fps, background, clips, audioTracks, styles, layers, audio, lut, focus, shots
+        case followSpeakers, cropZoom, stabilization, pqLUT, convertSDR
+    }
+    static let fields = Fields(CodingKeys.self, nested: [
+        "clips": Clip.fields, "audioTracks": AudioTrack.fields, "layers": Layer.fields,
+        "audio": AudioSettings.fields, "shots": Shot.fields])
+
     func check() throws {
-        try require(!clips.isEmpty, "Empty timeline")
+        try require(!clips.isEmpty, #"Empty timeline. For a plain background, add a clip such as {"duration": 5}"#)
+        for clip in clips { try clip.check(mode: mode) }
+        try require(layout != nil || clips.allSatisfy(\.isMovie), "Set layout to use pictures or plain backgrounds")
+        try require(background == nil || mode == .sdr, "background needs sdr mode")
+        try require(mode != .copy || (audioTracks ?? []).isEmpty, "Audio tracks require rendering")
         try require(mode != .copy || audio == nil, "Mixing requires rendering")
         if mode == .copy || mode == .audio {
             try require((layers ?? []).isEmpty && lut == nil && fps == nil && layout == nil && stabilization == nil, "Effects require rendering")
         }
         if stabilization != nil {
-            try require(clips.count == 1 && (clips.first?.start ?? 0) == 0 && clips.first?.end == nil,
-                        "Stabilization requires one complete source clip")
+            guard clips.count == 1, let clip = clips.first else { throw Failure("Stabilization requires one complete source clip") }
+            try require(clip.isMovie && (clip.start ?? 0) == 0 && clip.end == nil && clip.speed == nil && clip.hold == nil &&
+                        clip.fit == nil && clip.zooms == nil, "Stabilization requires one complete source clip")
         }
         try require(focus == nil || layout == .reel, "Focus requires reel layout")
         if let cropZoom {
@@ -177,6 +259,9 @@ struct Cube {
 struct Shot: Decodable {
     let time, center: Double
     let pan: Bool?
+
+    enum CodingKeys: String, CodingKey, CaseIterable { case time, center, pan }
+    static let fields = Fields(CodingKeys.self)
 }
 
 extension Array where Element == Shot {

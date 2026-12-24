@@ -1,10 +1,13 @@
 import AVFoundation
 import AppKit
 
-struct OverlayEdit: Decodable {
+struct OverlayEdit: Checked {
     let index: Int?
     let layer: Layer?
     let remove: Bool?
+
+    enum CodingKeys: String, CodingKey, CaseIterable { case index, layer, remove }
+    static let fields = Fields(CodingKeys.self, nested: ["layer": Layer.fields])
 
     func apply(to recipe: inout Recipe) throws {
         var layers = recipe.layers ?? []
@@ -27,7 +30,7 @@ struct OverlayEdit: Decodable {
 
 /// Playback and frame sampling use the same timeline as export, without a writer.
 public struct Preview {
-    private let timeline: Timeline
+    let timeline: Timeline
     public var duration: Double { timeline.duration.seconds }
 
     /// Graphics projects on the timeline.
@@ -45,9 +48,9 @@ public struct Preview {
 
     private static func recipe(_ path: URL, scope: MediaScope?, edit: String?) throws -> Recipe {
         try scope?.validate(path)
-        var recipe: Recipe = try load(path)
+        var recipe = try loadRecipe(path)
         if let edit {
-            let change = try JSONDecoder().decode(OverlayEdit.self, from: Data(edit.utf8))
+            let change: OverlayEdit = try decodeChecked(Data(edit.utf8), from: "edit")
             try change.apply(to: &recipe)
         }
         try recipe.check()
@@ -72,7 +75,7 @@ public struct Preview {
 
     /// Projects whose code the recipe runs.
     public static func projects(in path: URL) throws -> [String] {
-        let recipe: Recipe = try load(path)
+        let recipe = try loadRecipe(path)
         return recipe.projects
     }
 
@@ -83,16 +86,21 @@ public struct Preview {
         return item
     }
 
+    func frameGenerator(maximum: CGFloat) -> AVAssetImageGenerator {
+        let generator = AVAssetImageGenerator(asset: timeline.asset)
+        generator.videoComposition = timeline.composition
+        generator.appliesPreferredTrackTransform = timeline.composition == nil
+        generator.maximumSize = CGSize(width: maximum, height: maximum)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        return generator
+    }
+
     public func frames(start: Double, count: Int, step: Double,
                        emit: (Double, Data) throws -> Void) async throws {
         try require((1...300).contains(count) && start >= 0 && step > 0 && step.isFinite &&
                     start + Double(count - 1) * step < duration, "Invalid preview range")
-        let generator = AVAssetImageGenerator(asset: timeline.asset)
-        generator.videoComposition = timeline.composition
-        generator.appliesPreferredTrackTransform = timeline.composition == nil
-        generator.maximumSize = CGSize(width: 1280, height: 1280)
-        generator.requestedTimeToleranceBefore = .zero
-        generator.requestedTimeToleranceAfter = .zero
+        let generator = frameGenerator(maximum: 1280)
         for index in 0..<count {
             try Task.checkCancellation()
             let time = CMTime(seconds: start + Double(index) * step, preferredTimescale: 60000)

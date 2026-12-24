@@ -1,0 +1,261 @@
+import AVFoundation
+import AppKit
+import XCTest
+@testable import LumeKit
+
+/// Renders small synthetic timelines and reads the result back.
+final class TimelineTests: XCTestCase {
+    private var root = URL(fileURLWithPath: "/")
+    private let red: [UInt8] = [255, 0, 0], green: [UInt8] = [0, 255, 0], blue: [UInt8] = [0, 0, 255]
+    private let gray: [UInt8] = [64, 64, 64]
+
+    override func setUpWithError() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Rendering needs Metal")
+        root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+    override func tearDownWithError() throws { try? FileManager.default.removeItem(at: root) }
+
+    private func recipe(_ body: String, styles: String = "{}") throws -> URL {
+        try Data(styles.utf8).write(to: root.appendingPathComponent("styles.json"))
+        let file = root.appendingPathComponent(UUID().uuidString + ".json")
+        try Data(#"{"mode":"sdr","layout":"landscape","fps":30,"background":"404040","styles":"styles.json",\#(body)}"#.utf8).write(to: file)
+        return file
+    }
+
+    /// `color` receives the frame and whether the pixel is in the right half.
+    private func movie(_ name: String, width: Int, height: Int, frames: Int, color: (Int, Bool) -> [UInt8]) async throws {
+        let writer = try AVAssetWriter(outputURL: root.appendingPathComponent(name), fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.proRes422, AVVideoWidthKey: width, AVVideoHeightKey: height,
+            AVVideoColorPropertiesKey: [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                                        AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                                        AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2]])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        for frame in 0..<frames {
+            while !input.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 1_000_000) }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &buffer)
+            let pixels = try XCTUnwrap(buffer)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            let bytes = try XCTUnwrap(CVPixelBufferGetBaseAddress(pixels)).assumingMemoryBound(to: UInt8.self)
+            let sides = [color(frame, false), color(frame, true)]
+            for row in 0..<height {
+                for column in 0..<width {
+                    let rgb = sides[column < width / 2 ? 0 : 1]
+                    let offset = row * CVPixelBufferGetBytesPerRow(pixels) + column * 4
+                    for channel in 0..<3 { bytes[offset + channel] = rgb[2 - channel] }
+                    bytes[offset + 3] = 255
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: Int64(frame), timescale: 30)))
+        }
+        input.markAsFinished()
+        writer.endSession(atSourceTime: CMTime(value: Int64(frames), timescale: 30))
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+    }
+
+    private func picture(_ name: String, width: Int, height: Int, color: [UInt8]) throws {
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
+                                                    samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB,
+                                                    bytesPerRow: width * 3, bitsPerPixel: 24))
+        let bytes = try XCTUnwrap(bitmap.bitmapData)
+        for index in 0..<(width * height * 3) { bytes[index] = color[index % 3] }
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: root.appendingPathComponent(name))
+    }
+
+    private func tone(_ name: String, seconds: Double, amplitude: Double, from start: Double = 0) throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
+        let count = Int(seconds * 48000)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)))
+        buffer.frameLength = AVAudioFrameCount(count)
+        for channel in 0..<2 {
+            for frame in 0..<count {
+                buffer.floatChannelData?[channel][frame] = Double(frame) < start * 48000 ? 0 : Float(amplitude * sin(2 * .pi * 997 * Double(frame) / 48000))
+            }
+        }
+        try AVAudioFile(forWriting: root.appendingPathComponent(name), settings: format.settings).write(from: buffer)
+    }
+
+    /// Colors at points given as fractions of the frame, from the top left.
+    private func colors(_ file: URL, at seconds: Double, _ points: [(Double, Double)]) async throws -> [[UInt8]] {
+        var data = Data()
+        try await Preview(file).frames(start: seconds, count: 1, step: 1) { data = $1 }
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: data))
+        return try points.map { point in
+            var pixel = [Int](repeating: 0, count: 4)
+            bitmap.getPixel(&pixel, atX: Int(point.0 * Double(bitmap.pixelsWide - 1)), y: Int(point.1 * Double(bitmap.pixelsHigh - 1)))
+            return try pixel.prefix(3).map { try XCTUnwrap(UInt8(exactly: $0)) }
+        }
+    }
+    private func expect(_ found: [[UInt8]], _ wanted: [[UInt8]], _ message: String = "", line: UInt = #line) {
+        // JPEG and the change of color space shift primaries, so compare loosely.
+        let close = zip(found, wanted).allSatisfy { zip($0, $1).allSatisfy { abs(Int($0) - Int($1)) < 45 } }
+        XCTAssertTrue(close && found.count == wanted.count, "\(message) \(found) is not \(wanted)", line: line)
+    }
+
+    func testBackgroundPictureAndMoviesOfDifferentSizes() async throws {
+        let (red, blue) = (red, blue)
+        try picture("tall.png", width: 100, height: 200, color: green)
+        try await movie("small.mov", width: 320, height: 180, frames: 30) { _, _ in red }
+        try await movie("square.mov", width: 240, height: 240, frames: 30) { _, _ in blue }
+        let file = try recipe(#""clips":[{"duration":1},{"file":"tall.png","duration":1,"fit":"contain"},{"file":"small.mov"},{"file":"square.mov"},{"duration":0.5}]"#)
+        let points = [(0.05, 0.5), (0.5, 0.5)]
+        expect(try await colors(file, at: 0.5, points), [gray, gray], "background")
+        expect(try await colors(file, at: 1.5, points), [gray, green], "contained picture")
+        expect(try await colors(file, at: 2.5, points), [red, red], "first movie")
+        expect(try await colors(file, at: 3.5, points), [blue, blue], "square movie fills the frame")
+        expect(try await colors(file, at: 4.25, points), [gray, gray], "background at the end")
+        let preview = try await Preview(file)
+        XCTAssertEqual(preview.duration, 4.5, accuracy: 0.01)
+        let without = root.appendingPathComponent("no-layout.json")
+        try Data(#"{"mode":"sdr","clips":[{"file":"small.mov"},{"file":"square.mov"}]}"#.utf8).write(to: without)
+        let report = try await check(without)
+        XCTAssertEqual(report.errors.first?.message, "Clips have different sizes. Set layout to join them")
+    }
+
+    func testSpeedAndHold() async throws {
+        let (red, green, blue) = (red, green, blue)
+        // One second of red, one second of green, and a single blue frame at the end.
+        try await movie("steps.mov", width: 320, height: 180, frames: 61) { frame, _ in frame < 30 ? red : (frame < 60 ? green : blue) }
+        let clip = try recipe(#""clips":[{"file":"steps.mov","speed":2,"hold":1},{"duration":0.5}]"#)
+        let layer = try recipe(#""clips":[{"duration":2.5}],"layers":[{"style":"full","file":"steps.mov","speed":2,"hold":0.984,"end":2}]"#,
+                               styles: #"{"full":{"kind":"video"}}"#)
+        for (name, file) in [("clip", clip), ("layer", layer)] {
+            for (time, color) in [(0.4, red), (0.6, green), (0.9, green), (1.1, blue), (1.9, blue), (2.2, gray)] {
+                expect(try await colors(file, at: time, [(0.5, 0.5)]), [color], "\(name) at \(time)")
+            }
+        }
+        let long = try recipe(#""clips":[{"duration":4}],"layers":[{"style":"full","file":"steps.mov"}]"#, styles: #"{"full":{"kind":"video"}}"#)
+        let message = try await check(long).errors.first?.message
+        XCTAssertTrue(message?.contains("hold to keep the last frame") == true, message ?? "")
+    }
+
+    func testZoomAndRoundedCorners() async throws {
+        let (red, blue) = (red, blue)
+        try await movie("halves.mov", width: 320, height: 180, frames: 60) { _, right in right ? blue : red }
+        let zoom = #""zooms":[{"time":0.5,"left":0.6,"top":0.2,"width":0.3,"height":0.3,"move":0.2},{"time":1.2,"move":0}]"#
+        let file = try recipe(#""clips":[{"file":"halves.mov",\#(zoom)}]"#)
+        let sides = [(0.1, 0.5), (0.9, 0.5)]
+        expect(try await colors(file, at: 0.4, sides), [red, blue])
+        expect(try await colors(file, at: 0.8, sides), [blue, blue])
+        expect(try await colors(file, at: 1.3, sides), [red, blue])
+
+        let framed = try recipe(#""clips":[{"duration":2}],"layers":[{"style":"box","file":"halves.mov",\#(zoom)}]"#,
+                                styles: #"{"box":{"kind":"video","x":0.25,"y":0.25,"width":0.5,"height":0.5,"radius":0.1}}"#)
+        let points = [(0.255, 0.26), (0.3, 0.5), (0.7, 0.5), (0.2, 0.5), (0.8, 0.5)]
+        expect(try await colors(framed, at: 0.2, points), [gray, red, blue, gray, gray])
+        expect(try await colors(framed, at: 0.9, points), [gray, blue, blue, gray, gray], "The zoom stays inside its box")
+    }
+
+    func testCenteredVideo() async throws {
+        let red = red
+        try await movie("square.mov", width: 180, height: 180, frames: 30) { _, _ in red }
+        let file = try recipe(#""clips":[{"duration":1}],"layers":[{"style":"box","file":"square.mov"}]"#,
+                              styles: #"{"box":{"kind":"video","centered":true}}"#)
+        expect(try await colors(file, at: 0.5, [(0.1, 0.5), (0.5, 0.5), (0.9, 0.5)]), [gray, red, gray])
+    }
+
+    func testAudioTracks() async throws {
+        try tone("voice.wav", seconds: 1, amplitude: 0.25)
+        try tone("music.wav", seconds: 6, amplitude: 0.25)
+        let settings = #"{"thresholdDB":-40,"floor":0.1,"attack":0.05,"hold":0.05,"release":0.05}"#
+        let file = try recipe(#""clips":[{"duration":4}],"audioTracks":[{"file":"voice.wav","start":1,"voice":true,"audio":{"volume":0}},{"file":"music.wav","audio":{"ducking":\#(settings)}}]"#)
+        let output = root.appendingPathComponent("result.mp4")
+        let seconds = try await export(file, to: output)
+        XCTAssertEqual(seconds, 4, accuracy: 0.1)
+        let asset = AVURLAsset(url: output)
+        let track = try await asset.loadTracks(withMediaType: .audio).first
+        let levels = try AudioLevels.read(asset, track: try XCTUnwrap(track)).db
+        func level(_ time: Double) -> Double { levels[Int(time / AudioLevels.step)] }
+        XCTAssertEqual(level(0.5) - level(1.5), 20, accuracy: 1.5, "Music gets quieter under the voice")
+        XCTAssertEqual(level(0.5), level(3), accuracy: 1, "Music returns after the voice")
+
+        let video = try await asset.loadTracks(withMediaType: .video).first
+        let format = try await XCTUnwrap(video).load(.formatDescriptions).first
+        XCTAssertEqual(format.map { CMFormatDescriptionGetMediaSubType($0) }, kCMVideoCodecType_H264)
+
+        for (track, message) in [(#"{"file":"voice.wav","start":5}"#, "starts outside"), (#"{"file":"voice.wav","end":3}"#, "cannot play until"),
+                                 (#"{"file":"missing.wav"}"#, "Cannot read missing.wav"),
+                                 (#"{"file":"music.wav","audio":{"ducking":\#(settings)}}"#, "Ducking needs")] {
+            let error = try await check(recipe(#""clips":[{"duration":4}],"audioTracks":[\#(track)]"#)).errors.first?.message ?? "nothing"
+            XCTAssertTrue(error.contains(message), error)
+        }
+    }
+
+    func testSoundStaysInSyncAfterSpeedChanges() async throws {
+        // One second of silence, then one second of sound.
+        try tone("late.wav", seconds: 2, amplitude: 0.25, from: 1)
+        let file = root.appendingPathComponent("sound.json"), output = root.appendingPathComponent("sound.m4a")
+        let clips = [4, 2, 1.5, 2, 1].map { #"{"file":"late.wav","speed":\#($0)}"# }.joined(separator: ",")
+        try Data(#"{"mode":"audio","clips":[\#(clips)]}"#.utf8).write(to: file)
+        _ = try await export(file, to: output)
+        let asset = AVURLAsset(url: output)
+        let track = try await asset.loadTracks(withMediaType: .audio).first
+        let levels = try AudioLevels.read(asset, track: try XCTUnwrap(track)).db
+        let loud = levels.map { $0 > -30 }
+        let starts = loud.indices.dropFirst().filter { loud[$0] && !loud[$0 - 1] }.map { Double($0) * AudioLevels.step }
+        // Each clip lasts 2 / speed, and its sound starts halfway through.
+        let wanted = [0.25, 1, 2.167, 3.333, 4.833]
+        XCTAssertEqual(starts.count, wanted.count, "\(starts)")
+        for (found, wanted) in zip(starts, wanted) { XCTAssertEqual(found, wanted, accuracy: 0.05, "\(starts)") }
+        XCTAssertEqual(try XCTUnwrap(starts.last), 4.833, accuracy: 0.03, "Delays must not add up")
+    }
+
+    func testLoudnessOfAReferenceTone() async throws {
+        // BS.1770 reads a full-scale 997 Hz tone in both channels as 0 LUFS.
+        try tone("tone.wav", seconds: 3, amplitude: 0.1)
+        let result = try await measureLoudness(root.appendingPathComponent("tone.wav"))
+        XCTAssertEqual(try XCTUnwrap(result.integratedLUFS), -20, accuracy: 0.15)
+        XCTAssertEqual(try XCTUnwrap(result.truePeakDB), -20, accuracy: 0.15)
+        try tone("silence.wav", seconds: 1, amplitude: 0)
+        let silence = try await measureLoudness(root.appendingPathComponent("silence.wav"))
+        XCTAssertNil(silence.integratedLUFS)
+        XCTAssertNil(silence.truePeakDB)
+    }
+
+    func testCheckFindsUnreadableText() async throws {
+        let styles = #"{"title":{"kind":"text","y":0.4,"height":0.2,"size":0.08},"low":{"kind":"text","y":0.1,"size":0.05},"tiny":{"kind":"text","y":0.8,"size":0.015}}"#
+        func warnings(_ layers: String) async throws -> [String] {
+            let report = try await check(recipe(#""clips":[{"duration":6}],"layers":[\#(layers)]"#, styles: styles))
+            XCTAssertTrue(report.ok, report.json)
+            return report.warnings.map(\.message)
+        }
+        let clean = try await warnings(#"{"style":"title","text":"A clear title","end":3},{"style":"low","text":"With a subtitle","end":3},{"style":"title","text":"Next one","start":3}"#)
+        XCTAssertEqual(clean, [])
+        let captions = try await warnings((0..<3).map { #"{"style":"low","text":"One small step","highlight":\#($0),"start":\#(Double($0) * 0.5),"end":\#(Double($0 + 1) * 0.5)}"# }.joined(separator: ","))
+        XCTAssertEqual(captions, [], "Highlighted captions count as one line")
+        for (layers, message) in [
+            (#"{"style":"title","text":"First"},{"style":"title","text":"Second"}"#, "overlaps layer 0"),
+            (#"{"style":"title","text":"Gone too soon","end":0.4}"#, "shows for 0.4 seconds"),
+            (#"{"style":"tiny","text":"Small print"}"#, "too small"),
+            (#"{"style":"title","text":"\#(String(repeating: "long ", count: 14))","end":6}"#, "shrinks to"),
+            (#"{"style":"title","text":"Outside","keyframes":[{"time":0,"x":-0.2}]}"#, "leaves the frame")] {
+            let found = try await warnings(layers)
+            XCTAssertTrue(found.contains { $0.contains(message) }, "\(message) not in \(found)")
+        }
+    }
+
+    func testCheckSkipsProjectsWithoutPermission() async throws {
+        let report = try await check(recipe(#""clips":[{"duration":2}],"layers":[{"project":"intro"}]"#))
+        XCTAssertTrue(report.ok)
+        XCTAssertEqual(report.warnings.map(\.layer), [0])
+    }
+
+    func testSheet() async throws {
+        let file = try recipe(#""clips":[{"duration":1},{"duration":1}]"#)
+        let sheet = try await Preview(file).sheet()
+        XCTAssertEqual(NSBitmapImageRep(data: sheet)?.pixelsWide, 1920)
+        let times = sheetTimes(clips: [0..<2, 2..<4], layers: [0.5..<1.5], zooms: [3], frame: 0.1)
+        for (found, wanted) in zip(times, [0, 1, 1.9, 2, 3, 3.9]) { XCTAssertEqual(found, wanted, accuracy: 0.001) }
+        XCTAssertEqual(times.count, 6)
+        XCTAssertEqual(sheetTimes(clips: [0..<500], layers: (0..<200).map { Double($0)..<Double($0 + 1) }, zooms: [], frame: 0.1).count, 48)
+    }
+}

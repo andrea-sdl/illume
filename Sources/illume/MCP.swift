@@ -79,6 +79,12 @@ enum MCP {
                     encoded = data.base64EncodedString()
                 }
                 return encoded
+            case "sheet":
+                return try await Preview(URL(fileURLWithPath: values[1]), scope: scope, graphics: graphics).sheet().base64EncodedString()
+            case "check":
+                return try await check(URL(fileURLWithPath: values[1]), scope: scope, graphics: graphics).json
+            case "loudness":
+                return try await measureLoudness(URL(fileURLWithPath: values[1]), scope: scope, graphics: graphics).json
             case "voices":
                 try await centerVoices(URL(fileURLWithPath: values[1]), to: URL(fileURLWithPath: values[2]))
                 return "Wrote centered stereo audio to \(values[2])"
@@ -101,6 +107,9 @@ enum MCP {
 
     private static let tools = [
         Tool("frame", "Sample the composed recipe at a timeline second as a JPEG without exporting.", ["recipe", "seconds"], optional: ["edit"]),
+        Tool("check", "Find mistakes in a recipe before rendering: unknown fields, missing files, bad times, and text that overlaps, shrinks, leaves the frame or shows too briefly.", ["recipe"]),
+        Tool("sheet", "Get one JPEG with labeled frames from the whole recipe: both sides of every cut, every clip and layer, and the end of every zoom.", ["recipe"]),
+        Tool("loudness", "Measure integrated loudness (LUFS) and true peak of a movie, or of a recipe's mix without rendering it.", ["movie"]),
         Tool("preview", "Watch a local recipe in Review and reload saved edits to it or its graphics projects. If the result says rendering, check status for progress.", ["recipe"], optional: ["seconds", "edit"]),
         Tool("review", "Open a movie in Illume Review, optionally paused at a timestamp.", ["movie"], optional: ["seconds"]),
         Tool("status", "Read the open movie, playhead, playback and note status."),
@@ -113,7 +122,7 @@ enum MCP {
         Tool("pauses", "Analyze silence and write a new JSON edit recipe beside the movie.", ["movie", "output"]),
         Tool("voices", "Average two microphone channels into a new stereo WAV file.", ["movie", "output"]),
         Tool("isolate", "Keep the voice and reduce noise and echo in a new stereo WAV file. Strength runs from 0 to 100 (default). Use the result as a clip's soundtrack.", ["movie", "output"], optional: ["strength"]),
-        Tool("render", "Render a trusted local recipe into a new MOV or M4A file. Layers can name a HyperFrames or Remotion project folder if the user started the server with --allow-projects.", ["recipe", "output"])
+        Tool("render", "Render a trusted local recipe into a new MOV, MP4 or M4A file. Run check first. Layers can name a HyperFrames or Remotion project folder if the user started the server with --allow-projects.", ["recipe", "output"])
     ]
 
     static func serve(scope: MediaScope, allowProjects: Bool) async throws {
@@ -190,7 +199,7 @@ enum MCP {
                   let args = (params["arguments"] ?? Object()) as? Object else { return error(-32602, "Invalid tool call") }
             do {
                 let text = try await tool.call(args, scope: scope, allowProjects: allowProjects)
-                if name == "frame" {
+                if name == "frame" || name == "sheet" {
                     result = ["content": [["type": "image", "mimeType": "image/jpeg", "data": text]]]
                 } else {
                     result = ["content": [["type": "text", "text": text]]]

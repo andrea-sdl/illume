@@ -2,10 +2,16 @@ import AVFoundation
 
 struct VolumeKey: Codable {
     let time, volume: Double
+
+    enum CodingKeys: String, CodingKey, CaseIterable { case time, volume }
+    static let fields = Fields(CodingKeys.self)
 }
 
 struct Ducking: Decodable {
     let thresholdDB, floor, attack, hold, release: Double
+
+    enum CodingKeys: String, CodingKey, CaseIterable { case thresholdDB, floor, attack, hold, release }
+    static let fields = Fields(CodingKeys.self)
 
     func check() throws {
         try require((-120...0).contains(thresholdDB) && (0...1).contains(floor) &&
@@ -33,6 +39,9 @@ struct AudioSettings: Decodable {
     let volume, fadeIn, fadeOut: Double?
     let keyframes: [VolumeKey]?
     let ducking: Ducking?
+
+    enum CodingKeys: String, CodingKey, CaseIterable { case volume, fadeIn, fadeOut, keyframes, ducking }
+    static let fields = Fields(CodingKeys.self, nested: ["keyframes": VolumeKey.fields, "ducking": Ducking.fields])
 
     func check(duration: Double) throws {
         try require((0...1).contains(volume ?? 1) && (fadeIn ?? 0) >= 0 && (fadeOut ?? 0) >= 0 &&
@@ -68,16 +77,16 @@ struct MixInput {
     let settings: AudioSettings
     let start, duration: Double
 
-    func parameters(sidechain: AudioLevels?) throws -> AVAudioMixInputParameters {
+    func parameters(sidechain: [AudioLevels]) throws -> AVAudioMixInputParameters {
         try settings.check(duration: duration)
         let parameters = AVMutableAudioMixInputParameters(track: track)
         let duck = settings.ducking
         var ranges = [Range<Double>]()
         if let duck {
-            guard let sidechain else { throw Failure("Ducking requires main audio") }
-            ranges = sidechain.activeRanges(threshold: duck.thresholdDB, hold: duck.hold).filter {
+            try require(!sidechain.isEmpty, "Ducking needs clips with sound or an audio track with \"voice\": true")
+            ranges = sidechain.flatMap { $0.activeRanges(threshold: duck.thresholdDB, hold: duck.hold) }.filter {
                 $0.upperBound + duck.release > start && $0.lowerBound - duck.attack < start + duration
-            }
+            }.sorted { $0.lowerBound < $1.lowerBound }
         }
         // Split ramps at exact authored times and sample the product of
         // overlapping fades, volume automation and sidechain gain at 100 Hz.
@@ -109,7 +118,8 @@ struct MixInput {
     }
 }
 
-func makeAudioMix(_ asset: AVMutableComposition, main: AVCompositionTrack?,
+/// Ducking follows the clips' sound and every audio track marked as a voice.
+func makeAudioMix(_ asset: AVMutableComposition, main: AVCompositionTrack?, voices: [AVCompositionTrack] = [],
                   settings: AudioSettings?, overlays: [MixInput], duration: Double) throws -> AVAudioMix? {
     guard settings != nil || !overlays.isEmpty else { return nil }
     var inputs = overlays
@@ -118,11 +128,43 @@ func makeAudioMix(_ asset: AVMutableComposition, main: AVCompositionTrack?,
         try require(settings.ducking == nil, "Set ducking on an overlay to follow the main audio")
         inputs.append(MixInput(track: main, settings: settings, start: 0, duration: duration))
     }
-    var levels: AudioLevels?
-    if let main, overlays.contains(where: { $0.settings.ducking != nil }) {
-        levels = try AudioLevels.read(asset, track: main)
+    var levels = [AudioLevels]()
+    if overlays.contains(where: { $0.settings.ducking != nil }) {
+        levels = try ([main].compactMap { $0 } + voices).map { try AudioLevels.read(asset, track: $0) }
     }
     let mix = AVMutableAudioMix()
     mix.inputParameters = try inputs.map { try $0.parameters(sidechain: levels) }
     return mix
+}
+
+/// Places the recipe's audio tracks and returns the ones that count as voices.
+func addAudioTracks(_ tracks: [AudioTrack], to asset: AVMutableComposition, root: URL,
+                    duration: Double) async throws -> (inputs: [MixInput], voices: [AVCompositionTrack]) {
+    var inputs = [MixInput]()
+    var voices = [AVCompositionTrack]()
+    for track in tracks {
+        try Task.checkCancellation()
+        let source = try await openMedia(track.file, root: root)
+        guard let sound = try await selectAudio(source, preferStereo: true) else { throw Failure("No audio: \(track.file)") }
+        let available = try await sound.load(.timeRange)
+        let start = track.start ?? 0, offset = track.sourceStart ?? 0
+        let length = available.duration.seconds - offset
+        try require(start >= 0 && start < duration && offset >= 0 && length > 0, "\(track.file) starts outside the timeline or its file")
+        let end = track.end ?? min(duration, start + length)
+        // Encoded files can end a few milliseconds early.
+        try require(end > start && end <= duration + 0.0001 && end - start <= length + 0.05,
+                    "\(track.file) cannot play until \(end). It has \((length * 1000).rounded() / 1000) seconds, and the timeline ends at \(duration)")
+        guard let target = asset.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { throw Failure("Cannot create audio track") }
+        let range = CMTimeRange(start: available.start + CMTime(seconds: offset, preferredTimescale: 60000),
+                                duration: CMTime(seconds: min(length, end - start), preferredTimescale: 60000))
+        try target.insertTimeRange(range, of: sound, at: CMTime(seconds: start, preferredTimescale: 60000))
+        let settings = track.audio ?? AudioSettings(volume: nil, fadeIn: nil, fadeOut: nil, keyframes: nil, ducking: nil)
+        inputs.append(MixInput(track: target, settings: settings, start: start, duration: end - start))
+        if track.voice == true {
+            try require(settings.ducking == nil, "A voice cannot have ducking: \(track.file)")
+            voices.append(target)
+        }
+    }
+    return (inputs, voices)
 }

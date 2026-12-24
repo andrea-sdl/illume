@@ -16,6 +16,10 @@ third-party dependencies. [Guida italiana](README.it.md)
 - **Live preview.** Save a recipe and the open player updates without an export.
 - **Titles, captions and layouts.** Build landscape and vertical versions from
   the same footage.
+- **Introductions without footage.** Start from a plain background, pictures and
+  screen recordings, then add zooms, music and a voice-over.
+- **Checks an agent can use.** Find mistakes and unreadable text, see every cut in
+  one image and measure loudness.
 - **Web graphics.** Place transparent videos, or point a layer at a HyperFrames
   or Remotion project and see it refresh as you edit.
 - **Cleaner sound.** Isolate a voice from noise and echo, detect long pauses

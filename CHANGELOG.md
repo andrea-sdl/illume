@@ -1,5 +1,18 @@
 # Release history
 
+## Unreleased
+
+- **Breaking:** Unknown fields in recipes and styles files are now errors that suggest the
+  closest name. They were ignored before.
+- **Breaking:** `centered` now also centers images and videos in their box.
+- Find mistakes and hard-to-read text with `illume check`, see the whole recipe in one
+  image with `illume sheet` and measure sound with `illume loudness`. All three work over MCP.
+- Add music, voice-over and sound effects with `audioTracks`.
+- Start a recipe from a plain background or a picture, and join clips of different sizes in `sdr`.
+- Change the speed of clips and video layers, hold their last frame, zoom to an area and round
+  their corners.
+- Export `sdr` recipes to H.264 MP4.
+
 ## 0.6.0
 
 - Transparent ProRes 4444 overlays keep their transparency.

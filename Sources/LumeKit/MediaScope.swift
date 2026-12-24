@@ -38,9 +38,11 @@ public struct MediaScope: Sendable {
     }
 
     func validate(_ recipe: Recipe, at folder: URL) throws {
-        try require(recipe.clips.count <= 4096 && (recipe.layers?.count ?? 0) <= 10000, "Timeline too large")
+        try require(recipe.clips.count <= 4096 && (recipe.layers?.count ?? 0) <= 10000 &&
+                    (recipe.audioTracks?.count ?? 0) <= 1000, "Timeline too large")
         var assets = [recipe.styles,recipe.lut,recipe.pqLUT,recipe.focus,recipe.stabilization]
         for clip in recipe.clips { assets.append(contentsOf: [clip.file, clip.soundtrack]) }
+        assets += (recipe.audioTracks ?? []).map(\.file)
         for layer in recipe.layers ?? [] {
             try require((layer.text?.utf8.count ?? 0) <= 4096 && (layer.keyframes?.count ?? 0) <= 4096, "Layer too large")
             assets.append(layer.file)

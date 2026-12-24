@@ -31,7 +31,7 @@ illume status
   commands return JSON.
 - Audio-only recipes (`"mode": "audio"`) cannot be previewed.
 - Recipes with graphics projects run those projects' code. Add
-  `--allow-projects` to `preview`, `frame` or `stream`. When you open one with
+  `--allow-projects` to `preview`, `frame`, `stream` or `sheet`. When you open one with
   `⌘O`, Illume lists the projects and asks first.
 
 When a recipe is open in live preview, Illume watches the JSON file every
@@ -226,6 +226,7 @@ without exporting a movie:
 ```sh
 illume frame edit.json 4.5 | your-image-reader
 illume stream edit.json 4 8 0.25 | your-json-reader
+illume sheet edit.json > sheet.jpg
 ```
 
 Replace the readers with programs that accept standard input. The `stream`
@@ -236,7 +237,10 @@ between them in seconds.
 - `illume stream` writes one JSON line per frame. This example writes eight,
   a quarter of a second apart, starting at 4 seconds. Each line
   contains `seconds` and a base64-encoded `jpeg`.
-- Both commands accept the same optional final edit JSON argument as
+- `illume sheet` writes one JPEG of the whole recipe, with a time under each
+  frame: both sides of every cut, the middle of every clip and layer, and the end
+  of every zoom. It shows up to 48 frames.
+- `frame` and `stream` accept the same optional final edit JSON argument as
   `illume preview`.
 - A stream samples one recipe snapshot as fast as decoding allows, up to 300
   frames, requesting a 1280-pixel maximum edge. Start a new stream to inspect
@@ -268,10 +272,13 @@ an illustrative path.
 | `review` | `{"movie": "/project/result.mov", "seconds": 4.5}` (`seconds` optional) | Opens the player or switches to the movie. |
 | `preview` | `{"recipe": "/project/reel.json", "seconds": 1.25, "edit": {"index": 1, "remove": true}}` (`seconds` and `edit` optional, `edit` needs `seconds`) | Shows the saved recipe or a temporary in-memory layer edit in the player. Omit `edit` to restore the saved version. Waits up to two minutes for graphics, then returns with `rendering` set. |
 | `frame` | `{"recipe": "/project/reel.json", "seconds": 1.25, "edit": {"index": 1, "remove": true}}` (`edit` optional) | Returns a JPEG image of the frame. Repeat with the same timestamp and a different `edit` to compare. |
+| `check` | `{"recipe": "/project/reel.json"}` | Mistakes and hard-to-read text, as [`illume check`](recipes.md#check-before-you-render) reports them. |
+| `sheet` | `{"recipe": "/project/reel.json"}` | One JPEG with labeled frames from the whole recipe. |
+| `loudness` | `{"movie": "/project/reel.json"}` (a recipe, movie or sound) | Integrated loudness in LUFS and true peak in dB. |
 | `notes` | `{"movie": "/project/reel.json"}` | Saved point and range notes in seconds, even when the player is closed. |
 | `wait_notes` | `{"movie": "/project/reel.json", "seconds": 15}` | Next unanswered note and `token`, or `{"timeout": true}`. |
 | `reply` | `{"movie": "/project/reel.json", "token": "<returned UUID>", "text": "I kept the full pause."}` | Saves a reply up to 4096 UTF-8 bytes under the note. |
 | `voices` | `{"movie": "/project/input.mov", "output": "/project/centered.wav"}` | Averages two stereo microphone channels into a 24-bit WAV. |
 | `isolate` | `{"movie": "/project/input.mov", "output": "/project/clean.wav", "strength": 80}` (`strength` optional) | Isolates speech on macOS 15+ into a centered stereo WAV. |
 | `pauses` | `{"movie": "/project/result.mov", "output": "/project/cuts.json"}` | Writes a draft recipe that cuts pauses, next to the movie. Uses the default threshold and durations. |
-| `render` | `{"recipe": "/project/reel.json", "output": "/project/reel.mov"}` | Exports a new `.mov`, `.m4a` or (for `sdr2020`) `.mp4` file. |
+| `render` | `{"recipe": "/project/reel.json", "output": "/project/reel.mov"}` | Exports a new `.mov`, `.m4a` or (for `sdr` and `sdr2020`) `.mp4` file. |

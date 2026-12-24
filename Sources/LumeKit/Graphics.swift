@@ -94,11 +94,7 @@ struct GraphicsProject {
         let key = try digest(arguments(to: cache) + [folder.path, program.path,
                                                      String(updated?.timeIntervalSince1970 ?? 0), fingerprint()])
         let movie = cache.appendingPathComponent(key + ".mov")
-        if manager.fileExists(atPath: movie.path) {
-            // Opening a movie marks it as used, so cleanup leaves it alone.
-            try? manager.setAttributes([.modificationDate: Date()], ofItemAtPath: movie.path)
-            return movie
-        }
+        if reuse(movie) { return movie }
         await access.rendering(name)
         let temporary = cache.appendingPathComponent(UUID().uuidString + ".mov")
         defer { try? manager.removeItem(at: temporary) }
@@ -149,18 +145,26 @@ struct GraphicsProject {
         let package = tool == .remotion ? "@remotion/cli" : "hyperframes"
         throw Failure("\(name) needs \(tool.rawValue). Run npm install \(package) in the project, or set \(variable)")
     }
+}
 
-    private func removeOldMovies(in cache: URL) {
-        let manager = FileManager.default
-        let files = (try? manager.contentsOfDirectory(at: cache, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        for file in files where file.pathExtension == "mov" {
-            let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-            if let date, date.timeIntervalSinceNow < -30 * 24 * 3600 { try? manager.removeItem(at: file) }
-        }
+/// Opening a movie marks it as used, so cleanup leaves it alone.
+func reuse(_ movie: URL) -> Bool {
+    let manager = FileManager.default
+    guard manager.fileExists(atPath: movie.path) else { return false }
+    try? manager.setAttributes([.modificationDate: Date()], ofItemAtPath: movie.path)
+    return true
+}
+
+func removeOldMovies(in cache: URL) {
+    let manager = FileManager.default
+    let files = (try? manager.contentsOfDirectory(at: cache, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+    for file in files where ["mov", "caf"].contains(file.pathExtension) {
+        let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        if let date, date.timeIntervalSinceNow < -30 * 24 * 3600 { try? manager.removeItem(at: file) }
     }
 }
 
-private func digest(_ values: [String]) -> String {
+func digest(_ values: [String]) -> String {
     SHA256.hash(data: Data(values.joined(separator: "\n").utf8)).map { String(format: "%02x", $0) }.joined()
 }
 
@@ -292,7 +296,7 @@ extension Recipe {
             let movie = try await project.movie(access: access)
             layers?[index].rendered = movie
             if layer.end == nil {
-                let length = try await videoLength(movie) - (layer.sourceStart ?? 0)
+                let length = (try await videoLength(movie) - (layer.sourceStart ?? 0)) / (layer.speed ?? 1) + (layer.hold ?? 0)
                 layers?[index].end = min(duration, (layer.start ?? 0) + length)
             }
         }

@@ -5,6 +5,9 @@ struct Keyframe: Decodable {
     let x, y, scale, opacity: Double?
     enum Easing: String, Decodable { case linear, smooth }
     let easing: Easing?
+
+    enum CodingKeys: String, CodingKey, CaseIterable { case time, x, y, scale, opacity, easing }
+    static let fields = Fields(CodingKeys.self)
 }
 
 struct Pose {

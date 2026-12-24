@@ -15,10 +15,12 @@ struct VideoLayer {
     init(_ layer: Layer, in composition: AVMutableComposition, root: URL,
          duration: Double, mode: Mode) async throws {
         guard let file = layer.project ?? layer.file, !file.isEmpty else { throw Failure("Missing overlay video") }
-        let url = layer.rendered ?? root.appendingPathComponent(file)
-        try require(FileManager.default.isReadableFile(atPath: url.path), "Cannot read overlay video: \(file)")
-        let source = AVURLAsset(url: url,
-                                options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let source: AVURLAsset
+        if let rendered = layer.rendered {
+            source = AVURLAsset(url: rendered, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        } else {
+            source = try await openMedia(file, root: root)
+        }
         guard let track = try await source.loadTracks(withMediaType: .video).first else {
             throw Failure("No overlay video track: \(file)")
         }
@@ -39,17 +41,18 @@ struct VideoLayer {
         } else {
             mapper = nil
         }
-        let flip = CGAffineTransform(scaleX: 1, y: -1)
-        let matrix = try await track.load(.preferredTransform)
-        orientation = flip.concatenating(matrix).concatenating(flip)
+        orientation = coreImageTransform(try await track.load(.preferredTransform))
         guard let target = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
         else { throw Failure("Cannot create overlay video track") }
         id = target.trackID
         let start = CMTime(seconds: layer.start ?? 0, preferredTimescale: 60000)
         let end = CMTime(seconds: layer.end ?? duration, preferredTimescale: 60000)
+        let speed = layer.speed ?? 1, hold = layer.hold ?? 0
         let offset = CMTime(seconds: range.lowerBound, preferredTimescale: 60000)
-        let sourceRange = CMTimeRange(start: available.start + offset, duration: end - start)
-        try target.insertTimeRange(sourceRange, of: track, at: start)
+        var length = end - start
+        if speed != 1 || hold > 0 { length = CMTime(seconds: range.upperBound - range.lowerBound, preferredTimescale: 60000) }
+        let sourceRange = CMTimeRange(start: available.start + offset, duration: length)
+        try insert(sourceRange, of: track, into: target, at: start, speed: speed, hold: hold)
         guard let settings = layer.audio else {
             audio = nil
             return
@@ -61,9 +64,10 @@ struct VideoLayer {
         let audioRange = try await sound.load(.timeRange)
         let overlap = CMTimeRangeGetIntersection(sourceRange, otherRange: audioRange)
         try require(overlap.isValid && !overlap.isEmpty, "Missing overlay audio in selected range")
-        try destination.insertTimeRange(overlap, of: sound, at: start + (overlap.start - sourceRange.start))
+        try await insertSound(overlap, of: sound, from: source, into: destination,
+                              at: start + scaled(overlap.start - sourceRange.start, by: speed), speed: speed)
         audio = MixInput(track: destination, settings: settings, start: start.seconds,
-                         duration: sourceRange.duration.seconds)
+                         duration: scaled(sourceRange.duration, by: speed).seconds)
     }
 
     /// `managed` lets Core Image convert the overlay from its own color tags.

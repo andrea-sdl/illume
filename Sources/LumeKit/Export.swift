@@ -33,14 +33,16 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil,
                    graphics: GraphicsAccess = .denied) async throws -> Double {
     try scope?.validate(path)
     try scope?.validate(output, output: true)
-    let spec: Recipe = try load(path)
+    let spec = try loadRecipe(path)
     try spec.check()
     try graphics.check(spec)
     let fm = FileManager.default
     let audioOnly = spec.mode == .audio
-    var ext = audioOnly ? "m4a" : "mov"
-    if spec.mode == .sdr2020 && output.pathExtension.lowercased() == "mp4" { ext = "mp4" }
-    try require(output.pathExtension.lowercased() == ext && !fm.fileExists(atPath:output.path), "Expected new .\(ext) file")
+    var types = audioOnly ? ["m4a"] : ["mov"]
+    if spec.mode == .sdr || spec.mode == .sdr2020 { types.append("mp4") }
+    let ext = output.pathExtension.lowercased()
+    try require(types.contains(ext), "\(spec.mode.rawValue) mode writes .\(types.joined(separator: " or .")) files")
+    try require(!fm.fileExists(atPath: output.path), "\(output.lastPathComponent) already exists. Choose a new file name")
     let root = path.deletingLastPathComponent()
     try scope?.validate(spec, at: root)
     let timeline = try await prepare(spec, root: root, scope: scope, graphics: graphics)
@@ -62,7 +64,9 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil,
         session.videoComposition = composition
         session.audioMix = mix
         session.outputURL = tmp
-        session.outputFileType = audioOnly ? .m4a : .mov
+        session.outputFileType = [ "m4a": .m4a, "mp4": .mp4 ][ext] ?? .mov
+        // Lets a browser start playing an MP4 before it has the whole file.
+        session.shouldOptimizeForNetworkUse = ext == "mp4"
         await withTaskCancellationHandler {
             await session.export()
         } onCancel: {
@@ -106,6 +110,7 @@ struct Timeline {
     let preset: String
     let firstTransfer: String?
     let hasAudio: Bool
+    let segments: [Segment]
 }
 
 func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
@@ -119,16 +124,38 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     try require(audioOnly || video != nil,"No video track")
     var cursor = CMTime.zero, canvas = CGSize.zero, hasAudio = false
     var firstTransfer: String?
+    var segments = [Segment]()
+    // Clips on an SDR timeline can differ, because each one is placed on the frame by itself.
+    let flexible = spec.mode == .sdr
     for clip in spec.clips {
         try Task.checkCancellation()
-        let source = AVURLAsset(url:root.appendingPathComponent(clip.file),options:[AVURLAssetPreferPreciseDurationAndTimingKey:true])
+        let clipStart = cursor
+        func add(_ content: Segment.Content) {
+            segments.append(Segment(content: content, start: clipStart, contain: clip.fit == .contain, zooms: clip.zooms ?? []))
+        }
+        if !clip.isMovie, let video, let seconds = clip.duration {
+            let length = CMTime(seconds: seconds, preferredTimescale: 60000)
+            // A track is only valid while its asset is, so keep the asset.
+            let blank = try await blankMovie()
+            guard let track = try await blank.loadTracks(withMediaType: .video).first else { throw Failure("Missing background") }
+            let whole = try await track.load(.timeRange)
+            try video.insertTimeRange(whole, of: track, at: cursor)
+            video.scaleTimeRange(CMTimeRange(start: cursor, duration: whole.duration), toDuration: length)
+            add(try clip.file.map { .picture(try loadPicture($0, root: root)) } ?? .blank)
+            try Zoom.check(clip.zooms ?? [], duration: seconds)
+            cursor = cursor + length
+            continue
+        }
+        let name = clip.file ?? ""
+        let speed = clip.speed ?? 1
+        let source = try await openMedia(name, root: root)
         let duration = try await source.load(.duration)
         let bounds = try clip.bounds(duration.seconds)
         let start = CMTime(seconds:bounds.lowerBound,preferredTimescale:60000)
         let end = clip.end == nil ? duration : CMTime(seconds:bounds.upperBound,preferredTimescale:60000)
         let range = CMTimeRange(start:start,end:end)
         if let video {
-            guard let track = try await source.loadTracks(withMediaType:.video).first else { throw Failure("No video: \(clip.file)") }
+            guard let track = try await source.loadTracks(withMediaType:.video).first else { throw Failure("No video: \(name)") }
             let transform = try await track.load(.preferredTransform)
             let size = try await track.load(.naturalSize)
             let rect = CGRect(origin:.zero,size:size).applying(transform).standardized
@@ -139,7 +166,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
                       CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_YCbCrMatrix) as? String == AVVideoYCbCrMatrix_ITU_R_2020
                 else { throw Failure("Expected Rec.2020 primaries and matrix") }
             }
-            if cursor == .zero {
+            if canvas == .zero {
                 canvas = rect.size
                 video.preferredTransform = transform
                 firstTransfer = tf
@@ -153,7 +180,12 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
                     FileHandle.standardError.write(Data("illume: Re-encoding HEVC join for frame-accurate cuts.\n".utf8))
                 }
             }
-            try require(canvas == rect.size && video.preferredTransform == transform && tf == firstTransfer,"Normalize geometry, rotation and transfer before joining")
+            if flexible {
+                try require(canvas == rect.size || spec.layout != nil, "Clips have different sizes. Set layout to join them")
+            } else {
+                try require(canvas == rect.size && video.preferredTransform == transform && tf == firstTransfer,"Normalize geometry, rotation and transfer before joining")
+            }
+            add(.movie(coreImageTransform(transform), spec.mode == .sdr && isHDR(tf) ? try ToneMapper(size: size) : nil))
             switch spec.mode {
             case .sdr2020:
                 if spec.pqLUT != nil {
@@ -170,9 +202,13 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
             case .hlg: try require(tf == AVVideoTransferFunction_ITU_R_2100_HLG,"Expected HLG")
             default: break
             }
-            try video.insertTimeRange(range,of:track,at:cursor)
+            cursor = cursor + (try insert(range, of: track, into: video, at: cursor, speed: speed, hold: clip.hold ?? 0))
+            try Zoom.check(clip.zooms ?? [], duration: (cursor - clipStart).seconds)
+        } else {
+            cursor = cursor + scaled(range.duration, by: speed) + CMTime(seconds: clip.hold ?? 0, preferredTimescale: 60000)
         }
-        let sound = clip.soundtrack.map { AVURLAsset(url: root.appendingPathComponent($0)) } ?? source
+        var sound = source
+        if let soundtrack = clip.soundtrack { sound = try await openMedia(soundtrack, root: root) }
         let selected = try await selectAudio(sound, preferStereo: spec.layout != nil || spec.audio != nil)
         if let track = selected {
             let available = try await track.load(.timeRange)
@@ -182,11 +218,11 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
                             "Replacement audio does not cover cut")
             }
             if overlap.isValid && !overlap.isEmpty {
-                try audio.insertTimeRange(overlap,of:track,at:cursor + (overlap.start-start))
+                try await insertSound(overlap, of: track, from: sound, into: audio,
+                                      at: clipStart + scaled(overlap.start-start, by: speed), speed: speed)
                 hasAudio = true
             } else if audioOnly { throw Failure("No audio in cut") }
-        } else if audioOnly || clip.soundtrack != nil { throw Failure("Missing audio: \(clip.file)") }
-        cursor = cursor + range.duration
+        } else if audioOnly || clip.soundtrack != nil { throw Failure("Missing audio: \(name)") }
         if scope != nil { try require(cursor.seconds <= 14400, "MCP timeline exceeds four hours") }
     }
     if !hasAudio { asset.removeTrack(audio) }
@@ -202,11 +238,13 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     var overlays = [MixInput]()
     if !audioOnly && spec.mode != .copy {
         try await spec.renderGraphics(root: root, duration: cursor.seconds, access: graphics)
-        (composition, overlays) = try await render(asset, spec, root, canvas, toneMap: spec.mode == .sdr && isHDR(firstTransfer))
+        (composition, overlays) = try await render(asset, spec, root, canvas, segments: segments)
     }
-    let mix = try makeAudioMix(asset, main: hasAudio ? audio : nil, settings: spec.audio,
+    let added = try await addAudioTracks(spec.audioTracks ?? [], to: asset, root: root, duration: cursor.seconds)
+    overlays += added.inputs
+    let mix = try makeAudioMix(asset, main: hasAudio ? audio : nil, voices: added.voices, settings: spec.audio,
                                overlays: overlays, duration: cursor.seconds)
     return Timeline(recipe: spec, asset: asset, composition: composition, mix: mix,
                     duration: cursor, canvas: canvas, preset: preset, firstTransfer: firstTransfer,
-                    hasAudio: hasAudio || !overlays.isEmpty)
+                    hasAudio: hasAudio || !overlays.isEmpty, segments: segments)
 }

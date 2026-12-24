@@ -20,8 +20,12 @@ illume cut.json output.mov
 - Every path inside a recipe is relative to the recipe's folder.
 - All times are in seconds.
 - The output file must not exist yet.
-- Use `.mov` for video modes and `.m4a` for `"mode": "audio"`. Only `sdr2020`
-  can also write `.mp4`.
+- Use `.mov` for video modes and `.m4a` for `"mode": "audio"`. `sdr` and
+  `sdr2020` can also write `.mp4`. In `sdr`, that is H.264, which plays in any
+  browser.
+- Illume refuses fields it does not know, in recipes and in styles files, and
+  suggests the closest name. Run [`illume check`](#check-before-you-render) to
+  find mistakes without rendering.
 - Illume prints the render speed as a multiple of real time.
 - To watch a video recipe without exporting, run `illume preview cut.json 4.5`.
   Audio-only recipes cannot be previewed.
@@ -50,9 +54,11 @@ and 7 to 12 seconds, crops to 1920 × 1080 at 30 fps and exports Rec.709 SDR.
 | `clips` | Yes | array | Ordered list of clips. Must contain at least one clip. |
 | `layout` | No | string | Output frame size: `landscape` (1920 × 1080) or `reel` (1080 × 1920). Fills the frame and crops. Omit to keep the source size. |
 | `fps` | No | integer | Output frame rate, whole number from 1 to 120. |
+| `background` | No | string | Six-digit hex color behind clips that do not fill the frame. Defaults to black. `sdr` mode only. |
 | `styles` | No | string | Path to the styles JSON file used by `layers`. |
 | `layers` | No | array | Overlays drawn on top of the video in listed order. |
 | `audio` | No | object | Volume, fades and volume keyframes for the main audio track. |
+| `audioTracks` | No | array | [Music, voice-over and sound effects](#music-voice-over-and-sound-effects) placed on the timeline. |
 | `lut` | No | string | Path to a 3D `.cube` file. `sdr` mode only. |
 | `focus` | No | string | Path to a face-tracking JSON file. `reel` layout only. |
 | `shots` | No | array | Manual horizontal framing keyframes. `reel` layout only. |
@@ -69,21 +75,123 @@ time ranges to cut sections out, or list different files to join them.
 
 | Field | Required | Type | Description |
 | --- | --- | --- | --- |
-| `file` | Yes | string | Path to the source video file, relative to the recipe folder. |
+| `file` | No | string | Path to a video or picture, relative to the recipe folder. Omit it for a plain background. |
 | `start` | No | number | Start time in seconds. Defaults to the start of the file. |
 | `end` | No | number | End time in seconds, exclusive. Defaults to the end of the file. |
 | `soundtrack` | No | string | Path to a separate audio file that replaces this clip's audio. |
+| `duration` | Pictures and backgrounds | number | Seconds to show a picture or a plain background. Videos use `start` and `end`. |
+| `speed` | No | number | Playback speed from `0.1` to `10`. `2` plays twice as fast. Sound keeps its pitch. Videos only. |
+| `hold` | No | number | Seconds to keep the last frame on screen, in silence. Videos only. |
+| `fit` | No | string | `cover` fills the frame and crops. `contain` shows the whole picture with `background` around it. Defaults to `cover`. |
+| `zooms` | No | array | [Move closer to part of the picture](#zoom-to-an-area). |
 
 Rules for clips:
 
 - `end` is not included in the cut, so `0` to `5` gives 5 seconds of video.
 - `soundtrack` uses the same `start` and `end` times as the video clip. The
   audio file must begin at the start of the recording and cover the full cut.
-- Joined clips must share the same dimensions, rotation and transfer curve.
-  Illume stops if they differ.
-- When `layout` or `audio` is set, Illume selects a stereo AAC audio track if
-  the file has more than one audio track. Otherwise it uses the first audio
-  track.
+- In `sdr` recipes with a `layout`, clips can have different sizes, rotations and
+  color. In other cases, joined clips must share the same dimensions, rotation
+  and transfer curve, and Illume stops if they differ.
+- Pictures, plain backgrounds and `fit` need `sdr` mode. A recipe that uses
+  pictures or backgrounds also needs `layout`.
+- `speed` and `hold` do not work in `copy` mode. `zooms` do not work in `copy` or
+  `audio` mode.
+- Without `fps`, recipes with pictures, backgrounds, `speed` or `hold` use 30
+  frames a second.
+
+### Example: an introduction without footage
+
+A title on a plain background, a picture, a screen recording and an ending. Use
+your own `screenshot.png`, `recording.mov` (at least 10 seconds long),
+`voice.wav` and `music.wav`, and save the styles as `intro-styles.json`:
+
+```json
+{
+  "title": {
+    "kind": "text",
+    "x": 0.1,
+    "y": 0.44,
+    "width": 0.8,
+    "height": 0.12,
+    "size": 0.09,
+    "centered": true
+  }
+}
+```
+
+Save the recipe as `intro.json`:
+
+```json
+{
+  "mode": "sdr",
+  "layout": "landscape",
+  "fps": 30,
+  "background": "101418",
+  "clips": [
+    {"duration": 3},
+    {"file": "screenshot.png", "duration": 3, "fit": "contain"},
+    {
+      "file": "recording.mov",
+      "end": 10,
+      "speed": 2,
+      "hold": 1,
+      "fit": "contain",
+      "zooms": [
+        {"time": 1, "left": 0.6, "top": 0.1, "width": 0.35, "height": 0.35},
+        {"time": 4}
+      ]
+    },
+    {"duration": 3}
+  ],
+  "styles": "intro-styles.json",
+  "layers": [
+    {"style": "title", "text": "Meet the app", "end": 3, "fade": 0.3},
+    {"style": "title", "text": "Try it today", "start": 12, "fade": 0.3}
+  ],
+  "audioTracks": [
+    {"file": "voice.wav", "start": 3, "voice": true},
+    {
+      "file": "music.wav",
+      "audio": {
+        "volume": 0.5,
+        "fadeOut": 1,
+        "ducking": {
+          "thresholdDB": -42,
+          "floor": 0.2,
+          "attack": 0.1,
+          "hold": 0.3,
+          "release": 0.4
+        }
+      }
+    }
+  ]
+}
+```
+
+```sh
+illume check intro.json
+illume intro.json intro.mp4
+```
+
+## Zoom to an area
+
+Clips, image layers and video layers accept `zooms`. Each one moves to a new
+area and stays there until the next.
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `time` | Yes | Seconds from the start of the clip or layer when the move begins. |
+| `left`, `top` | No | Corner of the area, as fractions of the picture from its **top left**. |
+| `width`, `height` | No | Size of the area, as fractions of the picture. |
+| `move` | No | Length of the move in seconds. Defaults to `0.5`. Use `0` to cut. |
+
+- Set all four of `left`, `top`, `width` and `height`, or none. Without them,
+  the zoom returns to the starting view.
+- Illume shows the whole area. If its shape differs from the frame, some of the
+  surroundings stay visible too.
+- A move must finish before the next one starts.
+- Times count after `speed` is applied.
 
 ## Modes
 
@@ -94,7 +202,7 @@ delivery or HDR output.
 | --- | --- | --- |
 | `copy` | `.mov` | Cuts without re-encoding. Cut points depend on keyframes. Disallows `layers`, `lut`, `fps`, `layout`, `stabilization` and `audio`. Joining multiple HEVC clips triggers re-encoding with a warning to keep cuts exact. |
 | `audio` | `.m4a` | Extracts and mixes audio to M4A. Allows `audio` settings. Disallows `layers`, `lut`, `fps`, `layout` and `stabilization`. Cannot be previewed. |
-| `sdr` | `.mov` | Encodes Rec.709 SDR. Converts HLG and PQ sources to Rec.709 before applying `lut` and `layers`. |
+| `sdr` | `.mov` or `.mp4` | Encodes Rec.709 SDR in H.264. Converts HLG and PQ sources to Rec.709 before applying `lut` and `layers`. |
 | `sdr2020` | `.mov` or `.mp4` | Encodes 10-bit HEVC (Main 10) SDR Rec.2020. Accepts SDR Rec.2020 input, or PQ Rec.2020 input with `pqLUT`. Video overlays must be SDR. |
 | `hlg` | `.mov` | Experimental HEVC HDR output. Source must already use HLG. Check results on an HDR reference display. Dynamic Dolby Vision metadata is lost. |
 | `pq` | `.mov` | Experimental HEVC HDR output. Source must already use PQ unless `convertSDR` is `true`. Check results on an HDR reference display. Dynamic Dolby Vision metadata is lost. |
@@ -130,7 +238,8 @@ left** corner. The box must stay inside the frame (`x + width <= 1` and
 | `color` | `text`, `gradient` | White (`text`), black (`gradient`) | Six-digit hex color `RRGGBB` without `#`. |
 | `size` | `text` | `0.06` | Font size as a fraction of frame height. |
 | `font` | `text` | `HelveticaNeue-Bold` | PostScript font name, `system-serif` or `system-semibold`. |
-| `centered` | `text` | `false` | Center text inside the box. Affects text only. |
+| `centered` | `text`, `image`, `video` | `false` | Center the content horizontally inside the box. |
+| `radius` | `image`, `video` | `0` | Rounded corners, as a fraction of frame height. |
 | `outline` | `text` | `false` | Draw an outline around text characters. |
 | `direction` | `gradient` | Bottom solid | Set `"right"` to make the right edge solid and the left clear. By default, the bottom is solid and the top is clear. |
 
@@ -139,8 +248,8 @@ Placement rules:
 - Text shrinks to fit inside its box and never grows past `size`. Use one layer
   per line of text.
 - Images and videos scale to fit inside the box while keeping their original
-  aspect ratio, anchored at the box's bottom-left corner. `centered` does not
-  affect images or videos.
+  aspect ratio, anchored at the box's bottom-left corner. `centered` centers
+  them horizontally.
 
 ### Layer fields
 
@@ -162,13 +271,16 @@ timeline**.
 | `highlight` | `text` | None | Zero-based word index to color gold (for example, `0` highlights the first word). |
 | `enabled` | All | `true` | Set `false` to skip the layer and its audio in preview and export. |
 | `sourceStart` | `video` | Start of file | Seconds to skip from the start of the overlay video file. |
+| `speed` | `video` | `1` | Playback speed from `0.1` to `10`. |
+| `hold` | `video` | `0` | Seconds to keep the last frame at the end of the layer. Counts toward its length. |
+| `zooms` | `image`, `video` | None | [Move closer to part of the picture](#zoom-to-an-area). The box stays in place. |
 | `audio` | `video` | Silent | Audio settings object (volume, fades, keyframes, ducking). Video layers are muted without this field. |
 | `keyframes` | All | None | List of animation keyframes relative to the start of the layer. |
 
 Video layer rules:
 
-- Video layers never loop. Illume stops with an error if `sourceStart` plus the
-  layer duration exceeds the overlay file's duration.
+- Video layers never loop. Illume stops with an error if the layer needs more
+  video than the file has after `sourceStart`. Use `hold` to keep the last frame.
 - Without `audio`, a video layer is silent.
 - In `sdr` recipes, HLG and PQ video overlays are converted to Rec.709.
 - In `hlg` and `pq` recipes, HDR overlays must match the recipe's transfer
@@ -348,7 +460,8 @@ Keyframe rules:
 ## Audio and ducking
 
 Use an `audio` object at the top level of the recipe to control the main audio
-track, or inside a `video` layer to enable and mix that overlay's audio.
+track, inside a `video` layer to enable and mix that overlay's audio, or inside
+an entry of `audioTracks`.
 
 | Field | Applies to | Default | Description |
 | --- | --- | --- | --- |
@@ -356,7 +469,7 @@ track, or inside a `video` layer to enable and mix that overlay's audio.
 | `fadeIn` | Main and video layer | No fade | Audio fade-in duration in seconds. |
 | `fadeOut` | Main and video layer | No fade | Audio fade-out duration in seconds. |
 | `keyframes` | Main and video layer | None | List of `{"time": ..., "volume": ...}` points, interpolated linearly. |
-| `ducking` | Video layer only | None | Automatically lowers the layer's audio when the main track is active. |
+| `ducking` | Video layers and `audioTracks` | None | Automatically lowers this sound when the main track or a voice track is active. |
 
 Audio rules:
 
@@ -367,20 +480,47 @@ Audio rules:
 - Illume has no limiter. Leave volume headroom when mixing multiple tracks so
   the combined signal does not clip.
 
+### Music, voice-over and sound effects
+
+Each entry in `audioTracks` plays one sound file. Entries can overlap.
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `file` | Yes | Path to the sound, relative to the recipe folder. |
+| `start` | No | Seconds on the final timeline when it starts. Defaults to `0`. |
+| `end` | No | Seconds on the final timeline when it stops. Defaults to the end of the sound or of the video, whichever comes first. |
+| `sourceStart` | No | Seconds to skip from the start of the sound. |
+| `audio` | No | Volume, fades, keyframes and ducking, as in the table above. Times count from the start of this sound. |
+| `voice` | No | Set `true` on speech, so sounds with `ducking` get quieter under it. |
+
+- Sounds never loop. Illume stops if `end` is later than the sound can play.
+- `audioTracks` do not work in `copy` mode.
+
+### Measure loudness
+
+```sh
+illume loudness intro.json
+illume loudness intro.mp4
+```
+
+This prints the integrated loudness in LUFS and the true peak in dB, measured as
+ITU-R BS.1770 describes. A recipe is measured without exporting it. Many web
+platforms play sound at about -14 LUFS. Keep the peak below -1 dB.
+
 ### Ducking fields
 
-When you include `ducking` on a video layer's `audio` object, all five fields
-are required.
+When you include `ducking`, all five fields are required.
 
 | Field | Range | Description |
 | --- | --- | --- |
-| `thresholdDB` | `-120` to `0` | Main-track level in dBFS that triggers ducking. |
-| `floor` | `0` to `1` | Multiplier applied to the layer's volume while ducked. |
+| `thresholdDB` | `-120` to `0` | Level of the main track or a voice track, in dBFS, that triggers ducking. |
+| `floor` | `0` to `1` | Multiplier applied to the volume while ducked. |
 | `attack` | Above `0` | Seconds before speech when attenuation starts. |
 | `hold` | `0` or more | Seconds to hold attenuation across short pauses. |
-| `release` | Above `0` | Seconds to return to full layer volume after speech stops. |
+| `release` | Above `0` | Seconds to return to full volume after speech stops. |
 
-The detector measures main-track energy before automation in 20 ms windows.
+The detector measures the energy of the main track and voice tracks before
+automation, in 20 ms windows.
 Because it reacts to sound level rather than speech recognition, background
 noise can also trigger ducking.
 
@@ -626,6 +766,29 @@ or `.mp4`.
   with `"mode": "pq"` and `"convertSDR": true`. Illume writes a 10-bit PQ
   intermediate, though it cannot recover detail already lost in an 8-bit
   source.
+
+## Check before you render
+
+```sh
+illume check intro.json
+```
+
+This opens every file, prepares the timeline as an export would and prints JSON
+with `ok`, `seconds`, `width`, `height`, `errors` and `warnings`. It exits with an
+error only when the recipe cannot be rendered. Warnings name the layer and the
+time of text that:
+
+- overlaps other text
+- shrinks below 80% of its size to fit the box
+- is too small to read on a phone
+- leaves the frame
+- contains a line break
+- shows too briefly: less than half a second plus 0.3 seconds a word
+
+Graphics projects are skipped, with a warning, unless you add
+`--allow-projects`. Text inside them, and inside pictures and videos, is not
+checked. To look at the result, use a
+[contact sheet](review.md#sample-frames-for-an-agent).
 
 ## Clean up sound
 

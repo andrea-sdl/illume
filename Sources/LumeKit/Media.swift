@@ -1,0 +1,209 @@
+import AVFoundation
+import AppKit
+import CoreImage
+
+/// Movies Illume makes for itself. Unused ones are deleted after 30 days.
+private func mediaCache() throws -> URL {
+    let folder = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        .appendingPathComponent("Illume/media")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    return folder
+}
+
+/// Opens a movie or sound named in a recipe.
+func openMedia(_ name: String, root: URL) async throws -> AVURLAsset {
+    let file = root.appendingPathComponent(name)
+    try require(FileManager.default.isReadableFile(atPath: file.path), "Cannot read \(name)")
+    let asset = AVURLAsset(url: file, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+    do {
+        _ = try await asset.load(.duration)
+    } catch is CancellationError {
+        throw CancellationError()
+    } catch {
+        let reason = (error as NSError).localizedFailureReason ?? error.localizedDescription
+        throw Failure("Cannot open \(name). \(reason)")
+    }
+    return asset
+}
+
+/// AVFoundation needs a video track to run a timeline. This one stands in for
+/// pictures and plain backgrounds, and its frames are never drawn.
+func blankMovie() async throws -> AVURLAsset {
+    let cache = try mediaCache()
+    let movie = cache.appendingPathComponent("blank.mov")
+    if !reuse(movie) {
+        let temporary = cache.appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let writer = try AVAssetWriter(outputURL: temporary, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 64, AVVideoHeightKey: 64,
+            AVVideoColorPropertiesKey: [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                                        AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                                        AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2]])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: 64, kCVPixelBufferHeightKey as String: 64])
+        writer.add(input)
+        guard writer.startWriting() else { throw writer.error ?? Failure("Cannot create a background") }
+        writer.startSession(atSourceTime: .zero)
+        for frame in 0..<30 {
+            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(1)) }
+            var buffer: CVPixelBuffer?
+            guard let pool = adaptor.pixelBufferPool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess,
+                  let buffer, adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(frame), timescale: 30))
+            else { throw writer.error ?? Failure("Cannot create a background") }
+        }
+        input.markAsFinished()
+        writer.endSession(atSourceTime: CMTime(value: 1, timescale: 1))
+        await writer.finishWriting()
+        try require(writer.status == .completed, "Cannot create a background")
+        // Another export may have finished the same movie first.
+        do { try FileManager.default.moveItem(at: temporary, to: movie) } catch where reuse(movie) {}
+    }
+    return AVURLAsset(url: movie, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+}
+
+func loadPicture(_ name: String, root: URL) throws -> CIImage {
+    guard let picture = CIImage(contentsOf: root.appendingPathComponent(name), options: [.applyOrientationProperty: true])
+    else { throw Failure("Cannot read picture \(name)") }
+    return picture.movedToOrigin()
+}
+
+/// Adds part of a track at its new speed, then keeps the last frame for `hold` seconds.
+/// Returns the time it takes on the timeline.
+@discardableResult
+func insert(_ range: CMTimeRange, of source: AVAssetTrack, into target: AVMutableCompositionTrack, at start: CMTime,
+            speed: Double = 1, hold: Double = 0) throws -> CMTime {
+    try target.insertTimeRange(range, of: source, at: start)
+    var length = range.duration
+    if speed != 1 {
+        length = scaled(range.duration, by: speed)
+        target.scaleTimeRange(CMTimeRange(start: start, duration: range.duration), toDuration: length)
+    }
+    guard hold > 0 else { return length }
+    // Shorter than any frame, so it holds one picture.
+    let moment = CMTime(value: 1, timescale: 600)
+    let still = CMTime(seconds: hold, preferredTimescale: 60000)
+    try target.insertTimeRange(CMTimeRange(start: range.end - moment, duration: moment), of: source, at: start + length)
+    target.scaleTimeRange(CMTimeRange(start: start + length, duration: moment), toDuration: still)
+    return length + still
+}
+
+/// Adds sound at its new speed without changing its pitch. AVFoundation starts everything
+/// after a stretched section slightly late, so this stretches the sound into a file of the
+/// exact length and adds that at normal speed.
+func insertSound(_ range: CMTimeRange, of track: AVAssetTrack, from source: AVURLAsset, into target: AVMutableCompositionTrack,
+                 at start: CMTime, speed: Double) async throws {
+    if speed == 1 { return try target.insertTimeRange(range, of: track, at: start) }
+    let sound = try await stretched(range, of: track, from: source, speed: speed, cache: mediaCache())
+    guard let ready = try await sound.loadTracks(withMediaType: .audio).first else { throw Failure("Cannot change the speed of sound") }
+    try await target.insertTimeRange(ready.load(.timeRange), of: ready, at: start)
+}
+private func stretched(_ range: CMTimeRange, of track: AVAssetTrack, from source: AVURLAsset, speed: Double, cache: URL) async throws -> AVURLAsset {
+    let info = try source.url.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+    let key = digest(["sound 2", source.url.path, String(info.fileSize ?? 0), String(info.contentModificationDate?.timeIntervalSince1970 ?? 0),
+                      String(track.trackID), String(range.start.seconds), String(range.duration.seconds), String(speed)])
+    let file = cache.appendingPathComponent(key + ".caf")
+    if !reuse(file) {
+        let composition = AVMutableComposition()
+        guard let copy = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { throw Failure("No audio track") }
+        // The stretcher drops out briefly when it starts, so let it start on silence.
+        let lead = CMTime(value: 1, timescale: 2)
+        copy.insertEmptyTimeRange(CMTimeRange(start: .zero, duration: lead))
+        try copy.insertTimeRange(range, of: track, at: lead)
+        let length = scaled(range.duration, by: speed)
+        copy.scaleTimeRange(CMTimeRange(start: .zero, duration: lead + range.duration), toDuration: scaled(lead, by: speed) + length)
+        let output = AVAssetReaderAudioMixOutput(audioTracks: [copy], audioSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsNonInterleaved: false, AVLinearPCMIsBigEndianKey: false])
+        output.audioTimePitchAlgorithm = .timeDomain
+        let reader = try AVAssetReader(asset: composition)
+        guard reader.canAdd(output) else { throw Failure("Cannot decode audio") }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? Failure("Cannot decode audio") }
+        let temporary = cache.appendingPathComponent(UUID().uuidString + ".caf")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try write(output, skipping: Int((lead.seconds / speed * 48000).rounded()), frames: Int((length.seconds * 48000).rounded()), to: temporary)
+        guard reader.status != .failed else { throw reader.error ?? Failure("Cannot decode audio") }
+        reader.cancelReading()
+        _ = try FileManager.default.replaceItemAt(file, withItemAt: temporary)
+        removeOldMovies(in: cache)
+    }
+    return AVURLAsset(url: file, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+}
+/// Writes exactly this many frames. Extra sound is dropped and missing sound is silent.
+private func write(_ output: AVAssetReaderOutput, skipping lead: Int, frames: Int, to file: URL) throws {
+    guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 2, interleaved: true)
+    else { throw Failure("Cannot decode audio") }
+    let target = try AVAudioFile(forWriting: file, settings: [
+        AVFormatIDKey: kAudioFormatAppleLossless, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 2,
+        AVEncoderBitDepthHintKey: 24], commonFormat: .pcmFormatFloat32, interleaved: true)
+    var skip = lead, left = frames
+    func add(_ count: Int, fill: (UnsafeMutableRawBufferPointer) throws -> Void) throws {
+        guard count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
+              let samples = buffer.floatChannelData?[0] else { return }
+        buffer.frameLength = AVAudioFrameCount(count)
+        try fill(UnsafeMutableRawBufferPointer(start: samples, count: count * 8))
+        try target.write(from: buffer)
+        left -= count
+    }
+    while left > 0, let sample = output.copyNextSampleBuffer() {
+        try Task.checkCancellation()
+        guard let data = sample.dataBuffer else { continue }
+        let count = data.dataLength / 8, dropped = min(skip, count)
+        skip -= dropped
+        try add(min(left, count - dropped)) { bytes in
+            try require(CMBlockBufferCopyDataBytes(data, atOffset: dropped * 8, dataLength: bytes.count, destination: bytes.baseAddress!) == noErr,
+                        "Could not read PCM samples")
+        }
+    }
+    while left > 0 {
+        try add(min(left, 48000)) { bytes in _ = bytes.initializeMemory(as: UInt8.self, repeating: 0) }
+    }
+}
+
+func scaled(_ time: CMTime, by speed: Double) -> CMTime {
+    if speed == 1 { return time }
+    return CMTime(seconds: time.seconds / speed, preferredTimescale: 60000)
+}
+
+/// AVFoundation measures y from the top, Core Image from the bottom.
+func coreImageTransform(_ transform: CGAffineTransform) -> CGAffineTransform {
+    let flip = CGAffineTransform(scaleX: 1, y: -1)
+    return flip.concatenating(transform).concatenating(flip)
+}
+func color(_ hex: String, alpha: Double = 1) throws -> NSColor {
+    guard hex.count == 6, let rgb = UInt32(hex, radix: 16) else { throw Failure("Use RRGGBB for colors, not \(hex)") }
+    return NSColor(srgbRed: CGFloat(rgb >> 16)/255, green: CGFloat((rgb >> 8)&255)/255, blue: CGFloat(rgb&255)/255, alpha: alpha)
+}
+
+extension CIImage {
+    func movedToOrigin() -> CIImage {
+        transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
+    }
+    func rounded(_ radius: Double) -> CIImage {
+        let limit = min(extent.width, extent.height) / 2
+        guard radius > 0, let mask = CIFilter(name: "CIRoundedRectangleGenerator", parameters: [
+            kCIInputExtentKey: CIVector(cgRect: extent), kCIInputRadiusKey: min(radius, limit),
+            kCIInputColorKey: CIColor.white])?.outputImage else { return self }
+        return applyingFilter("CISourceInCompositing", parameters: [kCIInputBackgroundImageKey: mask])
+    }
+}
+
+/// One clip on the finished timeline.
+struct Segment {
+    enum Content {
+        case movie(CGAffineTransform, ToneMapper?)
+        case picture(CIImage)
+        case blank
+    }
+    let content: Content
+    let start: CMTime
+    let contain: Bool
+    let zooms: [Zoom]
+}
+extension [Segment] {
+    func current(at time: CMTime) -> Segment { last { $0.start <= time } ?? self[0] }
+}

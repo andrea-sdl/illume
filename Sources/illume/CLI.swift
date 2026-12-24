@@ -52,6 +52,19 @@ import LumeKit
                     }
                 }
                 return
+            case "sheet", "check", "loudness":
+                guard args.count == 3 else { throw Failure("Use \(args[1]) with one file") }
+                let file = URL(fileURLWithPath: args[2])
+                if args[1] == "sheet" {
+                    try FileHandle.standardOutput.write(contentsOf: await Preview(file, graphics: graphics).sheet())
+                } else if args[1] == "loudness" {
+                    print(try await measureLoudness(file, graphics: graphics).json)
+                } else {
+                    let report = try await check(file, graphics: graphics)
+                    print(report.json)
+                    if !report.ok { exit(1) }
+                }
+                return
             case "wait_notes", "reply", "preview", "review", "status", "play", "pause", "seek", "notes":
                 print(try await review(Array(args.dropFirst()), allowProjects: allowProjects))
                 return
@@ -60,11 +73,14 @@ import LumeKit
                 \(command) preview recipe.json [seconds [editJSON]]  (watch saved edits)
                 \(command) frame recipe.json seconds [editJSON]  (JPEG to stdout)
                 \(command) stream recipe.json seconds count step [editJSON]  (JSON lines with JPEG frames)
+                \(command) sheet recipe.json  (JPEG to stdout with every cut, clip, layer and zoom)
+                \(command) check recipe.json  (find mistakes and unreadable text, as JSON)
+                \(command) loudness movie-or-recipe  (LUFS and true peak, as JSON)
                 \(command) review [movie.mov] [seconds]
                 \(command) status | play | pause | seek seconds | notes movie.mov
                 \(command) wait_notes movie-or-recipe [seconds]
                 \(command) reply movie-or-recipe token "response"
-                \(command) project.json output.mov|output.m4a
+                \(command) project.json output.mov|output.mp4|output.m4a
                 \(command) voices movie.mov centered.wav
                 \(command) isolate movie.mov clean.wav [strength]  (keep the voice, 0 to 100)
                 \(command) convert movie.mov smaller.mp4 720|1080 [quality]  (HEVC, quality 0 to 1)
@@ -107,7 +123,7 @@ import LumeKit
                 return
             default: break
             }
-            guard args.count == 3 else { throw Failure("\(command) project.json output.mov|output.m4a") }
+            guard args.count == 3 else { throw Failure("\(command) project.json output.mov|output.mp4|output.m4a") }
             let start = ProcessInfo.processInfo.systemUptime
             let length = try await export(URL(fileURLWithPath:args[1]),to:URL(fileURLWithPath:args[2]), graphics: graphics)
             let elapsed = ProcessInfo.processInfo.systemUptime-start
