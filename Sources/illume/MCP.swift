@@ -73,7 +73,7 @@ enum MCP {
             case "frame":
                 guard let start = Double(values[2]) else { throw Failure("Invalid frame time") }
                 let preview = try await Preview(URL(fileURLWithPath: values[1]), scope: scope, edit: values.dropFirst(3).first,
-                                                graphics: graphics)
+                                                graphics: graphics, showing: (start, start))
                 var encoded = ""
                 try await preview.frames(start: start, count: 1, step: 1) { _, data in
                     encoded = data.base64EncodedString()

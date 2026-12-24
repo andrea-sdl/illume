@@ -242,6 +242,10 @@ between them in seconds.
   of every zoom. It shows up to 48 frames.
 - `frame` and `stream` accept the same optional final edit JSON argument as
   `illume preview`.
+- `frame` and `stream` render only the graphics projects that can be on screen at
+  those times, so a broken project does not block the rest of the recipe. Without
+  an `end`, a graphic can be on screen at any time after its `start`. `sheet`,
+  `preview` and exports need every project.
 - A stream samples one recipe snapshot as fast as decoding allows, up to 300
   frames, requesting a 1280-pixel maximum edge. Start a new stream to inspect
   another edit.

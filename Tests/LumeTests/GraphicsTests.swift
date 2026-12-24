@@ -126,6 +126,25 @@ final class GraphicsTests: XCTestCase {
         XCTAssertEqual(try manager.contentsOfDirectory(atPath: cache.path).count, 2, "Left a partial movie")
     }
 
+    func testSkipsGraphicsThatAreOffScreen() throws {
+        let layers = #"{"project":"a","end":2},{"project":"b","start":2,"end":4},{"project":"c","start":5},{"style":"s"}"#
+        func shown(_ first: Double, _ last: Double, fps: String = "30") throws -> [Int] {
+            let json = #"{"mode":"sdr","fps":\#(fps),"clips":[{"file":"v.mov"}],"layers":[\#(layers)]}"#
+            var cut = try JSONDecoder().decode(Recipe.self, from: Data(json.utf8))
+            cut.skipGraphics(before: first, after: last)
+            return (cut.layers ?? []).indices.filter { cut.layers?[$0].enabled != false }
+        }
+        XCTAssertEqual(try shown(1, 1), [0, 3])
+        XCTAssertEqual(try shown(3, 3), [1, 3])
+        XCTAssertEqual(try shown(4.5, 4.5), [3])
+        XCTAssertEqual(try shown(9, 9), [2, 3], "Without an end, a graphic may still be on screen")
+        XCTAssertEqual(try shown(1, 6), [0, 1, 2, 3])
+        // Between two frames, the picture comes from the earlier one.
+        XCTAssertEqual(try shown(2.01, 2.01), [0, 1, 3])
+        XCTAssertEqual(try shown(2.5, 2.5, fps: "null"), [0, 1, 3])
+        XCTAssertEqual(try shown(.nan, .nan), [0, 1, 2, 3])
+    }
+
     func testCancellationStopsTheTool() async throws {
         try write("", to: "intro/index.html")
         // The child must stop too, like a browser started by the real tool.

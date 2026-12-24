@@ -249,6 +249,30 @@ final class TimelineTests: XCTestCase {
         XCTAssertEqual(report.warnings.map(\.layer), [0])
     }
 
+    func testBrokenGraphicOnlyBlocksItsOwnFrames() async throws {
+        let tools = root.appendingPathComponent("node_modules/.bin"), title = root.appendingPathComponent("title")
+        for folder in [tools, title] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        try Data().write(to: title.appendingPathComponent("index.html"))
+        let tool = tools.appendingPathComponent("hyperframes")
+        try Data("#!/bin/sh\necho Line 3 is broken\nexit 1\n".utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let file = try recipe(#""clips":[{"duration":6}],"layers":[{"project":"title","start":2,"end":4}]"#)
+        func frame(_ time: Double, _ access: GraphicsAccess = GraphicsAccess(allowed: true)) async -> String {
+            do {
+                var size = 0
+                try await Preview(file, graphics: access, showing: (time, time)).frames(start: time, count: 1, step: 1) { size = $1.count }
+                return size > 0 ? "drawn" : "empty"
+            } catch { return String(describing: error) }
+        }
+        for time in [0.5, 5] {
+            let result = await frame(time)
+            XCTAssertEqual(result, "drawn", "\(time)")
+        }
+        let broken = await frame(3), denied = await frame(0.5, .denied)
+        XCTAssertTrue(broken.contains("Line 3 is broken"), broken)
+        XCTAssertTrue(denied.contains("--allow-projects"), "Skipping a project must not skip the question")
+    }
+
     func testSheet() async throws {
         let file = try recipe(#""clips":[{"duration":1},{"duration":1}]"#)
         let sheet = try await Preview(file).sheet()

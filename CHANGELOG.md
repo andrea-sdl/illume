@@ -12,6 +12,8 @@
 - Change the speed of clips and video layers, hold their last frame, zoom to an area and round
   their corners.
 - Export `sdr` recipes to H.264 MP4.
+- A broken graphics project no longer blocks `illume frame` and `illume stream` at times when it
+  is not on screen.
 
 ## 0.6.0
 

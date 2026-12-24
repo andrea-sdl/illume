@@ -289,6 +289,18 @@ extension Recipe {
         return try GraphicsProject(name: name, root: root, composition: layer.composition, fps: fps)
     }
 
+    /// Turns off graphics that cannot be on screen between two times, so a broken or slow
+    /// project only affects its own frames.
+    mutating func skipGraphics(before first: Double, after last: Double) {
+        // A frame can start up to one frame earlier than the time asked for.
+        let frame = 1 / Double(fps ?? 1)
+        for (index, layer) in (layers ?? []).enumerated() where layer.project != nil {
+            // Without an end, only rendering the project tells how long it lasts.
+            let ended = layer.end.map { $0 <= first - frame } ?? false
+            if ended || (layer.start ?? 0) > last + 0.001 { layers?[index].enabled = false }
+        }
+    }
+
     /// Points every graphics layer at its rendered movie.
     mutating func renderGraphics(root: URL, duration: Double, access: GraphicsAccess) async throws {
         for (index, layer) in (layers ?? []).enumerated() {

@@ -40,7 +40,7 @@ import LumeKit
                       let count = Int(stream ? args[4] : "1"), let step = Double(stream ? args[5] : "1")
                 else { throw Failure("Use frame recipe.json seconds or stream recipe.json seconds count step") }
                 let preview = try await Preview(URL(fileURLWithPath: args[2]), edit: args.count > length ? args.last : nil,
-                                                graphics: graphics)
+                                                graphics: graphics, showing: (start, start + Double(count - 1) * step))
                 try await preview.frames(start: start, count: count, step: step) { time, data in
                     if stream {
                         let row: [String: Any] = ["seconds": time, "jpeg": data.base64EncodedString()]
