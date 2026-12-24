@@ -5,6 +5,8 @@
 - **Breaking:** Unknown fields in recipes and styles files are now errors that suggest the
   closest name. They were ignored before.
 - **Breaking:** `centered` now also centers images and videos in their box.
+- Read how to write recipes with `illume guide`, or the `guide` tool over MCP. `illume guide skill`
+  prints a skill that teaches an agent to use Illume.
 - Find mistakes and hard-to-read text with `illume check`, see the whole recipe in one
   image with `illume sheet` and measure sound with `illume loudness`. All three work over MCP.
 - Add music, voice-over and sound effects with `audioTracks`.

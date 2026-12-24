@@ -155,7 +155,7 @@ try:
     assert rpc("ping")["result"] == {}
     assert {t["name"] for t in rpc("tools/list")["result"]["tools"]} == {
         "review", "play", "pause", "status", "seek", "notes", "reply", "wait_notes", "pauses", "render", "voices", "isolate", "frame", "preview",
-        "check", "sheet", "loudness"}
+        "check", "sheet", "loudness", "guide"}
     assert rpc("tools/call", name="invalid")["error"]["code"] == -32602
     tool("seek", fail=True, seconds=True)
     tool("seek", fail=True, seconds=-1)

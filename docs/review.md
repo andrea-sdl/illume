@@ -269,6 +269,7 @@ an illustrative path.
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
+| `guide` | `{"topic": "clips"}` (`topic` optional) | How to write a recipe, from the [recipe guide](recipes.md) and this page. |
 | `status` | None | Current player state, active `movie` path, `revision`, `previewError` and the project being rendered in `rendering`. |
 | `play` | None | Starts playback and returns player state. |
 | `pause` | None | Pauses playback and returns player state. |

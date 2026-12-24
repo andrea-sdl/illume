@@ -58,7 +58,9 @@ func decodeChecked<T: Checked>(_ data: Data, from name: String) throws -> T {
     try decode(data, from: name) { T.fields.problems(in: $0) }
 }
 func loadRecipe(_ url: URL) throws -> Recipe {
-    try decodeChecked(Data(contentsOf: url), from: url.lastPathComponent)
+    try require(!["mov", "mp4", "m4a", "m4v", "wav"].contains(url.pathExtension.lowercased()),
+                "\(url.lastPathComponent) is not a recipe. To look at a movie, name it as a clip in a new recipe")
+    return try decodeChecked(Data(contentsOf: url), from: url.lastPathComponent)
 }
 func loadStyles(_ recipe: Recipe, root: URL) throws -> [String: Look] {
     guard let name = recipe.styles else { return [:] }

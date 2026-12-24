@@ -9,6 +9,9 @@ notes and MCP workflows, see the [review and agent guide](review.md). For
 working title and caption templates, see the
 [talking head example](../Examples/TalkingHead/README.md).
 
+To read this guide in a terminal, run `illume guide` for a short start and
+`illume guide clips` for one topic.
+
 ## Start with one recipe
 
 Run a recipe with `illume` and a new output file name.
@@ -26,7 +29,7 @@ illume cut.json output.mov
 - Illume refuses fields it does not know, in recipes and in styles files, and
   suggests the closest name. Run [`illume check`](#check-before-you-render) to
   find mistakes without rendering.
-- Illume prints the render speed as a multiple of real time.
+- Illume prints the render speed as a multiple of real time, such as `7.6`.
 - To watch a video recipe without exporting, run `illume preview cut.json 4.5`.
   Audio-only recipes cannot be previewed.
 
@@ -146,8 +149,8 @@ Save the recipe as `intro.json`:
   ],
   "styles": "intro-styles.json",
   "layers": [
-    {"style": "title", "text": "Meet the app", "end": 3, "fade": 0.3},
-    {"style": "title", "text": "Try it today", "start": 12, "fade": 0.3}
+    {"style": "title", "text": "Meet the app", "end": 3, "fadeOut": 0.3},
+    {"style": "title", "text": "Try it today", "start": 12, "fade": 0.3, "fadeOut": 0}
   ],
   "audioTracks": [
     {"file": "voice.wav", "start": 3, "voice": true},
@@ -201,7 +204,7 @@ delivery or HDR output.
 | Mode | Output file | Purpose and limits |
 | --- | --- | --- |
 | `copy` | `.mov` | Cuts without re-encoding. Cut points depend on keyframes. Disallows `layers`, `lut`, `fps`, `layout`, `stabilization` and `audio`. Joining multiple HEVC clips triggers re-encoding with a warning to keep cuts exact. |
-| `audio` | `.m4a` | Extracts and mixes audio to M4A. Allows `audio` settings. Disallows `layers`, `lut`, `fps`, `layout` and `stabilization`. Cannot be previewed. |
+| `audio` | `.m4a` | Extracts and mixes audio to M4A. Allows `audio` settings and `audioTracks`. Disallows pictures, plain backgrounds, `layers`, `lut`, `fps`, `layout` and `stabilization`. Cannot be previewed. |
 | `sdr` | `.mov` or `.mp4` | Encodes Rec.709 SDR in H.264. Converts HLG and PQ sources to Rec.709 before applying `lut` and `layers`. |
 | `sdr2020` | `.mov` or `.mp4` | Encodes 10-bit HEVC (Main 10) SDR Rec.2020. Accepts SDR Rec.2020 input, or PQ Rec.2020 input with `pqLUT`. Video overlays must be SDR. |
 | `hlg` | `.mov` | Experimental HEVC HDR output. Source must already use HLG. Check results on an HDR reference display. Dynamic Dolby Vision metadata is lost. |
@@ -266,7 +269,7 @@ timeline**.
 | `start` | All | `0` | Start time on the final timeline, in seconds (inclusive). |
 | `end` | All | End of timeline, or of the graphic with `project` | End time on the final timeline, in seconds (exclusive). |
 | `fade` | All | No fade | Fade-in and fade-out duration in seconds. |
-| `fadeOut` | All | Value of `fade` | Separate fade-out duration in seconds. Use without `fade` to appear at full opacity and fade out. |
+| `fadeOut` | All | Value of `fade` | Separate fade-out duration in seconds. Use without `fade` to appear at full opacity and fade out. Set `0` with `fade` to only fade in. |
 | `font` | `text` | Style's `font` | Overrides the style's font for this layer. |
 | `highlight` | `text` | None | Zero-based word index to color gold (for example, `0` highlights the first word). |
 | `enabled` | All | `true` | Set `false` to skip the layer and its audio in preview and export. |
@@ -465,10 +468,10 @@ an entry of `audioTracks`.
 
 | Field | Applies to | Default | Description |
 | --- | --- | --- | --- |
-| `volume` | Main and video layer | `1` | Base linear volume from `0` to `1`. |
-| `fadeIn` | Main and video layer | No fade | Audio fade-in duration in seconds. |
-| `fadeOut` | Main and video layer | No fade | Audio fade-out duration in seconds. |
-| `keyframes` | Main and video layer | None | List of `{"time": ..., "volume": ...}` points, interpolated linearly. |
+| `volume` | All | `1` | Base linear volume from `0` to `1`. |
+| `fadeIn` | All | No fade | Audio fade-in duration in seconds. |
+| `fadeOut` | All | No fade | Audio fade-out duration in seconds. |
+| `keyframes` | All | None | List of `{"time": ..., "volume": ...}` points, interpolated linearly. |
 | `ducking` | Video layers and `audioTracks` | None | Automatically lowers this sound when the main track or a voice track is active. |
 
 Audio rules:
@@ -505,11 +508,13 @@ illume loudness intro.mp4
 
 This prints the integrated loudness in LUFS and the true peak in dB, measured as
 ITU-R BS.1770 describes. A recipe is measured without exporting it. Many web
-platforms play sound at about -14 LUFS. Keep the peak below -1 dB.
+platforms play sound at about -14 LUFS. Keep the peak below -1 dB. `volume` cannot
+go above `1`, so a quiet recording can stay below that level.
 
 ### Ducking fields
 
-When you include `ducking`, all five fields are required.
+When you include `ducking`, all five fields are required. For music under a
+voice, start with `-42`, `0.2`, `0.1`, `0.3` and `0.4`, in the order below.
 
 | Field | Range | Description |
 | --- | --- | --- |

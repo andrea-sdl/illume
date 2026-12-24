@@ -24,7 +24,7 @@ enum MCP {
         var schema: Object {
             var fields = Object()
             for key in required + optional {
-                if key == "token" || key == "text" {
+                if ["token", "text", "topic"].contains(key) {
                     fields[key] = ["type": "string", "minLength": 1, "maxLength": 4096] as Object
                 } else if key == "edit" {
                     fields[key] = ["type": "object", "description": "Temporary overlay edit. Append with layer, replace with index and layer, or remove with index and remove true. Index starts at zero. Supply seconds."]
@@ -46,7 +46,7 @@ enum MCP {
             var values = [name]
             for key in required + optional {
                 if args[key] == nil && optional.contains(key) { continue }
-                if key == "token" || key == "text" {
+                if ["token", "text", "topic"].contains(key) {
                     guard let text = args[key] as? String, !text.isEmpty, text.utf8.count <= 4096
                     else { throw Failure("Expected nonempty string up to 4096 bytes") }
                     values.append(text)
@@ -70,6 +70,8 @@ enum MCP {
             }
             let graphics = GraphicsAccess(allowed: allowProjects)
             switch name {
+            case "guide":
+                return try Guide.page(values.dropFirst().first)
             case "frame":
                 guard let start = Double(values[2]) else { throw Failure("Invalid frame time") }
                 let preview = try await Preview(URL(fileURLWithPath: values[1]), scope: scope, edit: values.dropFirst(3).first,
@@ -106,6 +108,7 @@ enum MCP {
     }
 
     private static let tools = [
+        Tool("guide", "Read how to write a recipe. Call it without a topic before your first recipe, then with a topic such as clips, layer fields, zoom or ducking.", optional: ["topic"]),
         Tool("frame", "Sample the composed recipe at a timeline second as a JPEG without exporting.", ["recipe", "seconds"], optional: ["edit"]),
         Tool("check", "Find mistakes in a recipe before rendering: unknown fields, missing files, bad times, and text that overlaps, shrinks, leaves the frame or shows too briefly.", ["recipe"]),
         Tool("sheet", "Get one JPEG with labeled frames from the whole recipe: both sides of every cut, every clip and layer, and the end of every zoom.", ["recipe"]),
@@ -189,7 +192,8 @@ enum MCP {
         case "initialize":
             guard let requested = params["protocolVersion"] as? String else { return error(-32602, "Missing version") }
             let selected = legacy.contains(requested) ? requested : legacy[0]
-            result = ["protocolVersion": selected, "serverInfo": info, "capabilities": capabilities]
+            result = ["protocolVersion": selected, "serverInfo": info, "capabilities": capabilities,
+                      "instructions": "Illume edits and renders video from JSON recipes. Call guide before writing one."]
         case "server/discover":
             result = ["supportedVersions": [modern], "capabilities": capabilities]
         case "ping": result = [:]

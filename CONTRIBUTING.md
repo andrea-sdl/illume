@@ -2,6 +2,8 @@
 
 Use a current Xcode and run the checks below from the repository root.
 Keep changes focused. Add tests for behavior and document recipe changes.
+`illume guide` is built from `docs/recipes.md`, `docs/review.md` and
+`skills/illume/SKILL.md`, through the links in `Sources/illume/Guide`.
 Use synthetic or redistributable fixtures. Never submit private video,
 transcripts, local paths, credentials or proprietary LUTs.
 

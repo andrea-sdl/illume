@@ -27,6 +27,12 @@ final class FieldsTests: XCTestCase {
         XCTAssertTrue(failure(#"{"mode":"sdr","clips":[}"#).hasPrefix("cut.json is not valid JSON."))
     }
 
+    func testAMovieIsNotARecipe() {
+        XCTAssertThrowsError(try loadRecipe(URL(fileURLWithPath: "/final.mp4"))) {
+            XCTAssertTrue(String(describing: $0).hasPrefix("final.mp4 is not a recipe"))
+        }
+    }
+
     func testStylesAreChecked() throws {
         let root = FileManager.default.temporaryDirectory
         let name = UUID().uuidString + ".json"

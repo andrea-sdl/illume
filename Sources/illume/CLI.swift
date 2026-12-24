@@ -52,6 +52,9 @@ import LumeKit
                     }
                 }
                 return
+            case "guide":
+                print(try Guide.page(args.dropFirst(2).joined(separator: " ")))
+                return
             case "sheet", "check", "loudness":
                 guard args.count == 3 else { throw Failure("Use \(args[1]) with one file") }
                 let file = URL(fileURLWithPath: args[2])
@@ -70,6 +73,7 @@ import LumeKit
                 return
             case "--help", "-h", nil:
                 print("""
+                \(command) guide [topic]  (how to write recipes, start here)
                 \(command) preview recipe.json [seconds [editJSON]]  (watch saved edits)
                 \(command) frame recipe.json seconds [editJSON]  (JPEG to stdout)
                 \(command) stream recipe.json seconds count step [editJSON]  (JSON lines with JPEG frames)

@@ -126,6 +126,18 @@ codex mcp add illume -- "$(command -v illume)" mcp --root "$PWD"
 Claude Code registers the server for that folder only, so start `claude` from
 there.
 
+To teach an agent how to use Illume, install its skill, for example in Claude
+Code:
+
+```sh
+mkdir -p ~/.claude/skills/illume
+illume guide skill > ~/.claude/skills/illume/SKILL.md
+```
+
+Any agent can also read `illume guide`, or call the `guide` tool over MCP. It
+comes with the command and matches your version. Run the lines above again after
+an update.
+
 Other MCP clients can run the `illume` binary with arguments
 `mcp --root DIRECTORY`. Repeat `--root` to allow more folders. If you omit
 `--root`, Illume uses the current directory. The server communicates over
