@@ -1,8 +1,9 @@
 name: macOS
 on:
-  # Xcode Cloud checks every push. This one tests a release on macOS 26.
   push:
+    branches: [main]
     tags: ['v*']
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
