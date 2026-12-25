@@ -121,6 +121,30 @@ final class TimelineTests: XCTestCase {
         XCTAssertEqual(report.errors.first?.message, "Clips have different sizes. Set layout to join them")
     }
 
+    /// The encoder used to store a dark background as gray until it caught up.
+    func testFirstFrameKeepsTheBackgroundColor() async throws {
+        let file = try recipe(#""clips":[{"duration":1}]"#)
+        let json = try String(contentsOf: file, encoding: .utf8).replacingOccurrences(of: "404040", with: "101418")
+        try Data(json.utf8).write(to: file)
+        let output = root.appendingPathComponent("dark.mp4")
+        _ = try await export(file, to: output)
+
+        let asset = AVURLAsset(url: output)
+        let reader = try AVAssetReader(asset: asset)
+        let track = try await asset.loadTracks(withMediaType: .video)[0]
+        let frames = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
+        reader.add(frames)
+        XCTAssertTrue(reader.startReading())
+        let pixels = try XCTUnwrap(frames.copyNextSampleBuffer().flatMap(CMSampleBufferGetImageBuffer))
+        CVPixelBufferLockBaseAddress(pixels, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+        let chroma = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixels, 1)).assumingMemoryBound(to: UInt8.self)
+        // 101418 is slightly blue: Cb 130 and Cr 126, where 128 is gray.
+        XCTAssertGreaterThan(chroma[0], 128)
+        XCTAssertLessThan(chroma[1], 128)
+    }
+
     func testSpeedAndHold() async throws {
         let (red, green, blue) = (red, green, blue)
         // One second of red, one second of green, and a single blue frame at the end.

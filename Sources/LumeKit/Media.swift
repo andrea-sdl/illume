@@ -203,6 +203,10 @@ struct Segment {
     let start: CMTime
     let contain: Bool
     let zooms: [Zoom]
+    var isStill: Bool {
+        if case .movie = content { return false }
+        return true
+    }
 }
 extension [Segment] {
     func current(at time: CMTime) -> Segment { last { $0.start <= time } ?? self[0] }

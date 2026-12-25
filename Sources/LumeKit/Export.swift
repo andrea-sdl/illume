@@ -62,6 +62,9 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil,
     } else {
         guard let session = AVAssetExportSession(asset:asset,presetName:preset) else { throw Failure("Unsupported preset") }
         session.videoComposition = composition
+        // In one pass the encoder tints a flat, dark background at the start. Two passes take
+        // about twice as long, so footage keeps one.
+        session.canPerformMultiplePassesOverSourceMediaData = timeline.segments.first?.isStill == true
         session.audioMix = mix
         session.outputURL = tmp
         session.outputFileType = [ "m4a": .m4a, "mp4": .mp4 ][ext] ?? .mov

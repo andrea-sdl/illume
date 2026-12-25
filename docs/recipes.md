@@ -30,6 +30,8 @@ illume cut.json output.mov
   suggests the closest name. Run [`illume check`](#check-before-you-render) to
   find mistakes without rendering.
 - Illume prints the render speed as a multiple of real time, such as `7.6`.
+- An `sdr` recipe that opens on a plain background or a picture is encoded in two
+  passes, so its first frame has the right colors. It takes about twice as long.
 - To watch a video recipe without exporting, run `illume preview cut.json 4.5`.
   Audio-only recipes cannot be previewed.
 
