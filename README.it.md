@@ -8,7 +8,9 @@ di ogni campo sono nella [guida alle ricette](docs/recipes.md) e nella
 
 ## Installazione
 
-Con Homebrew servono Apple Silicon e macOS 26 o successivo, senza Xcode.
+Homebrew compila Illume dai sorgenti. Servono Apple Silicon, macOS 26 o
+successivo, Xcode 26 o successivo e, finché il repository è privato, l'accesso
+con Git.
 Controlla `Formula/illume.rb` prima di autorizzarla. Se la tua versione di
 Homebrew non ha `brew trust`, salta quel passaggio.
 
