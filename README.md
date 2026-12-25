@@ -27,15 +27,17 @@ third-party dependencies. [Guida italiana](README.it.md)
 - **Steadier framing.** Follow two seated speakers, track a face and reduce
   camera shake.
 - **Smaller files.** Shrink a movie to 720p or 1080p HEVC while keeping HDR.
-- **Small install.** About 3.9 MB installed, with no third-party libraries.
+- **Small install.** 1.4 MB to download, about 3.9 MB installed, with no
+  third-party libraries.
 
 [Review a cut with your agent](#review-a-cut-with-your-agent) · [Connect an agent](#connect-an-agent) · [Recipe guide](docs/recipes.md) · [Review guide](docs/review.md)
 
 ## Install on macOS
 
-Homebrew builds Illume from source on Apple Silicon with macOS 26 or newer. You
-need Xcode 26 or newer. Rendering needs a Metal device, and the player needs a
-logged-in graphical session.
+Homebrew installs a prebuilt bottle on Apple Silicon with macOS 27. You do not
+need Xcode. On macOS 26, Homebrew builds Illume from source, which needs Xcode 26
+or newer. Rendering needs a Metal device, and the player needs a logged-in
+graphical session.
 
 The main branch doubles as a Homebrew tap. Review `Formula/illume.rb` before
 trusting it. On Homebrew versions without `brew trust`, skip that step.
