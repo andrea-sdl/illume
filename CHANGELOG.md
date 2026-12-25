@@ -1,6 +1,6 @@
 # Release history
 
-## Unreleased
+## 0.7.0
 
 - **Breaking:** Unknown fields in recipes and styles files are now errors that suggest the
   closest name. They were ignored before.

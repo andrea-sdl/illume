@@ -2,7 +2,7 @@ import AppKit
 import LumeKit
 
 @main struct CLI {
-    static let version = "0.6.0"
+    static let version = "0.7.0"
 
     @MainActor static func main() async {
         // A reply is free text, so leave its words alone.

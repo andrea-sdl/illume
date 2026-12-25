@@ -1,9 +1,42 @@
 # Illume
 
-CLI Swift per macOS 14+, Xcode 26. Nessun pacchetto esterno. Compositore Core Image su Metal.
+Illume è un editor video per macOS da usare nel terminale o con un agente AI
+tramite MCP. È scritto in Swift, senza pacchetti esterni, e disegna i fotogrammi
+con Core Image su Metal. Questa guida riassume le funzioni principali. I dettagli
+di ogni campo sono nella [guida alle ricette](docs/recipes.md) e nella
+[guida alla revisione](docs/review.md), in inglese.
+
+## Installazione
+
+Con Homebrew servono Apple Silicon e macOS 26 o successivo, senza Xcode.
+Controlla `Formula/illume.rb` prima di autorizzarla. Se la tua versione di
+Homebrew non ha `brew trust`, salta quel passaggio.
+
+```sh
+brew tap andrea-sdl/illume https://github.com/andrea-sdl/illume.git
+brew trust --formula andrea-sdl/illume/illume
+brew install andrea-sdl/illume/illume
+illume --version
+```
+
+Per compilare dai sorgenti usa Xcode 26 o successivo ed esegui
+`swift build -c release`. Il risultato funziona da macOS 14. Negli esempi che
+seguono, `.build/release/illume` è il programma compilato. Se hai usato Homebrew
+scrivi solo `illume`, `illume-focus` o `illume-stabilize`.
+
+## Guida per gli agenti
+
+`illume guide` stampa una breve introduzione e l'elenco degli argomenti, in
+inglese. `illume guide clips` stampa un solo argomento. Per insegnare a Claude
+Code a usare Illume, installa la skill e ripeti il comando dopo ogni aggiornamento:
+
+```sh
+mkdir -p ~/.claude/skills/illume
+illume guide skill > ~/.claude/skills/illume/SKILL.md
+```
 
 ## Primo montaggio
-Esegui swift test e swift build -c release. Metti input.mov (SDR con audio, almeno 12 s) accanto ai JSON. Lancia:
+Dalla cartella dei sorgenti esegui swift test e swift build -c release. Metti input.mov (SDR con audio, almeno 12 s) accanto ai JSON. Lancia:
 
     .build/release/illume sdr.json demo.mov
     .build/release/illume audio.json traccia.m4a
@@ -12,12 +45,86 @@ Esegui swift test e swift build -c release. Metti input.mov (SDR con audio, alme
 
 Gli esempi uniscono [0,5) e [7,12). Ripeti un file per spezzarlo oppure cambia file per ogni clip. Tempi in secondi. Ometti start/end per usare inizio/fine. I percorsi di input sono relativi al progetto. Il file di destinazione deve essere nuovo.
 
+Illume rifiuta i campi che non conosce, nelle ricette e negli stili, e suggerisce
+il nome più simile. In modalità `sdr` puoi esportare `.mov` o `.mp4`. In entrambi
+i casi il video è H.264, adatto a qualsiasi browser.
+
+## Introduzioni senza girato
+
+In modalità `sdr`, con `layout`, una clip può essere anche uno sfondo o
+un'immagine. In entrambi i casi indica `duration`.
+
+```json
+{
+  "mode": "sdr",
+  "layout": "landscape",
+  "fps": 30,
+  "background": "101418",
+  "clips": [
+    {"duration": 3},
+    {"file": "schermata.png", "duration": 3, "fit": "contain"},
+    {"file": "registrazione.mov", "end": 10, "speed": 2, "hold": 1, "fit": "contain",
+     "zooms": [{"time": 1, "left": 0.6, "top": 0.1, "width": 0.35, "height": 0.35}, {"time": 4}]},
+    {"duration": 3}
+  ],
+  "styles": "stili-intro.json",
+  "layers": [
+    {"style": "titolo", "text": "Ecco l'app", "end": 3, "fadeOut": 0.3},
+    {"style": "titolo", "text": "Provala oggi", "start": 12, "fade": 0.3, "fadeOut": 0}
+  ],
+  "audioTracks": [
+    {"file": "voce.wav", "start": 3, "voice": true},
+    {"file": "musica.wav", "audio": {"volume": 0.5, "fadeOut": 1,
+      "ducking": {"thresholdDB": -42, "floor": 0.2, "attack": 0.1, "hold": 0.3, "release": 0.4}}}
+  ]
+}
+```
+
+Salva gli stili in `stili-intro.json`:
+
+```json
+{
+  "titolo": {"kind": "text", "x": 0.1, "y": 0.44, "width": 0.8, "height": 0.12,
+             "size": 0.09, "centered": true}
+}
+```
+
+- `background` è il colore dietro le clip che non riempiono il fotogramma.
+  `fit` vale `cover` (riempie e ritaglia) oppure `contain` (mostra tutto).
+- `speed` va da 0,1 a 10 e conserva l'intonazione dell'audio. `hold` tiene fermo
+  l'ultimo fotogramma, in silenzio. Funzionano anche nei livelli video.
+- `zooms` avvicina a una zona dell'immagine. `left` e `top` partono dall'alto a
+  sinistra, al contrario degli stili. Senza coordinate si
+  torna all'inquadratura iniziale.
+  I tempi contano dall'inizio della clip, dopo `speed`.
+- `audioTracks` aggiunge musica, voce fuori campo ed effetti. I suoni con
+  `ducking` si abbassano sotto la traccia principale e sotto quelli con
+  `"voice": true`.
+- Se il video si apre su uno sfondo o un'immagine, Illume codifica in due
+  passaggi. Il primo fotogramma ha i colori giusti, ma l'esportazione richiede
+  circa il doppio del tempo.
+
+## Controlli prima di esportare
+
+```sh
+illume check intro.json
+illume sheet intro.json > provini.jpg
+illume loudness intro.json
+```
+
+- `check` trova errori nella ricetta e testi che si sovrappongono, si riducono
+  troppo, escono dal fotogramma o restano visibili per poco tempo.
+- `sheet` crea una sola immagine con i due lati di ogni taglio, ogni clip, ogni
+  livello e la fine di ogni zoom.
+- `loudness` misura volume (LUFS) e picco reale di una ricetta o di un filmato.
+  Molte piattaforme web usano circa -14 LUFS. Tieni il picco sotto -1 dB.
+
 ## Stili
 styles.json definisce rettangoli in frazioni del fotogramma, origine in basso a sinistra. size è relativa all'altezza. Usa nomi PostScript. Il testo si riduce per entrare nel rettangolo. La sfumatura va dal colore pieno in basso al trasparente in alto. I livelli seguono l'ordine del JSON e il tempo del montaggio finale. fade in secondi agisce su entrata e uscita. Per aggiungere un logo inserisci {"style":"logo","file":"mark.png","start":1,"end":4} in layers. Per cambiare font a una sola scritta aggiungi font al livello. Per un look SDR aggiungi "lut":"look.cube" al progetto. Solo LUT 3D RGB lineari sRGB, dominio 0–1, rosso più veloce, prima dei titoli. Le LUT log o Rec.709 gamma richiedono una conversione.
 
 ## Limiti da verificare
-AVMutableComposition monta la prima traccia video e il primo audio. Usa sorgenti omogenee per geometria, orientamento, codec, cadenza e colore. copy dipende dai fotogrammi chiave. audio esporta M4A. sdr ricodifica in Rec.709. fps intero opzionale. Rendering con Core Image su Metal, testi e immagini preparati una volta. AVAssetExportSession sceglie l'encoder, senza garanzia hardware.
-hlg.json e pq.json richiedono rispettivamente HLG e PQ BT.2020 e usano HEVC. Sperimentali. Il controllo della funzione di trasferimento in uscita non prova profondità 10 bit o fedeltà delle alte luci. Verificare su mire HDR, waveform e monitor HDR prima di lavori finali. Niente Dolby Vision dinamico o mix di formati. Verificare anche la rotazione dei video verticali.
+AVMutableComposition monta la prima traccia video e il primo audio. In modalità sdr con layout le clip possono avere dimensioni, rotazione e colore diversi. Negli altri casi usa sorgenti omogenee. copy dipende dai fotogrammi chiave. audio esporta M4A. sdr ricodifica in Rec.709 H.264, in MOV o MP4. fps intero opzionale. Rendering con Core Image su Metal, testi e immagini preparati una volta. AVAssetExportSession sceglie l'encoder, senza garanzia hardware.
+hlg.json e pq.json richiedono rispettivamente HLG e PQ BT.2020 e usano HEVC. Sperimentali. Il controllo della funzione di trasferimento in uscita non prova profondità 10 bit o fedeltà delle alte luci. Verificare su mire HDR, waveform e monitor HDR prima di lavori finali. Niente Dolby Vision dinamico. In hlg e pq le clip devono avere la stessa curva. Verificare anche la rotazione dei video verticali.
 
 ## Prestazioni
 bash bench.sh audio.json 4 m4a oppure bash bench.sh copy.json 5. La soglia è un esempio. 1x significa tempo reale. Un riscaldamento e cinque export, mediana minima obbligatoria. time riporta anche CPU e memoria. Per misurare regressioni conserva lo stesso filmato, stili, alimentazione e macchina, usa il 90% della mediana iniziale come soglia. Confronta FFmpeg a parità di qualità, dimensione, fps e contenuti. Per le ventole misura anche Energy Impact e pressione termica su export lunghi. Nessun risultato misurato incluso.
@@ -58,7 +165,8 @@ produce 1920 × 1080 e `reel` produce 1080 × 1920.
 ## Titoli e sottotitoli
 Nello stile, `direction: "right"` sposta la parte scura della sfumatura
 a destra. Per il testo sono disponibili i font `system-serif` e
-`system-semibold`, `centered: true` e `outline: true`.
+`system-semibold` e `outline: true`. `centered: true` centra testi, immagini
+e video nel rettangolo. `radius` arrotonda gli angoli di immagini e video.
 Nel livello, `highlight: 0` colora d'oro la prima parola.
 Usa un livello per ogni intervallo e una riga per livello.
 Con `end: 3.5` e `fadeOut: 0.9` il titolo è visibile subito e sfuma
@@ -186,12 +294,27 @@ secondo filmato con almeno 11 secondi di video.
   accelerare e rallentare gradualmente.
 - Senza il campo `audio` i video sovrapposti restano muti. Non si ripetono. Se il
   segmento richiesto supera la durata della traccia, il comando fallisce.
+  Usa `hold` per tenere fermo l'ultimo fotogramma.
   Per un progetto SDR, Illume converte i riquadri HLG e PQ in Rec.709.
-  In uscita HDR, la curva del riquadro deve corrispondere a quella del progetto.
+  In uscita HDR, un riquadro HDR deve avere la stessa curva del progetto. I riquadri
+  SDR sono accettati, con il bianco a 203 nit.
+- I video trasparenti in ProRes 4444 con colore SDR conservano la trasparenza.
 
 Per verificare la sovrapposizione di due filmati a 24 fps su un video
 a 30 fps esegui `python3 verify-overlays.py .build/release/illume`.
 Il test usa FFmpeg per generare e leggere i filmati di prova.
+
+## Grafiche HyperFrames e Remotion
+
+Un livello può indicare la cartella di un progetto HyperFrames o Remotion con
+`"project": "titolo-animato"`. Illume lo fa disegnare allo strumento, che devi
+aver già installato, e riusa il risultato finché il progetto non cambia. Per
+Remotion indica anche `composition`. Il progetto esegue codice, quindi serve
+`--allow-projects`. Usalo solo con progetti di cui ti fidi.
+
+```sh
+illume grafica.json finale.mov --allow-projects
+```
 
 ## Audio dei riquadri
 
@@ -224,7 +347,8 @@ principale, senza `ducking`. I tempi sono secondi dall'inizio del livello.
 
 I volumi sono lineari da 0 a 1. I punti di volume si interpolano in modo
 lineare. Le dissolvenze audio sono indipendenti dall'opacità. Il rilevatore
-misura l'energia della traccia principale prima delle automazioni, in finestre
+misura l'energia della traccia principale e di quelle con `"voice": true` prima
+delle automazioni, in finestre
 di 20 ms. Anche il rumore può attivarlo. `floor` moltiplica il livello
 impostato. `attack` anticipa l'attenuazione, `hold` unisce le pause brevi
 e `release` regola il ritorno al volume normale. Non c'è un limitatore.
@@ -247,7 +371,7 @@ Usa un montaggio già esportato a frequenza costante. Il taglio ricodifica
 il video e mantiene titoli e sottotitoli già impressi.
 
 Il comando `review` apre il lettore AVKit e SwiftUI integrato in Illume.
-Dopo `swift build -c release`, puoi installarlo nel tuo PATH.
+Se hai compilato dai sorgenti, puoi installarlo nel tuo PATH.
 
     mkdir -p "$HOME/.local/bin"
     install -m 755 .build/release/illume "$HOME/.local/bin/illume"
@@ -270,23 +394,37 @@ Non invia dati a un servizio AI.
 
 ### Agenti e MCP
 
-Per registrare il server locale in Codex usa il percorso assoluto.
+Per registrare il server locale in Claude Code o in Codex, esegui uno di questi
+comandi dalla cartella dei tuoi video.
 
+    claude mcp add illume -- "$(command -v illume)" mcp --root "$PWD"
     codex mcp add illume -- "$(command -v illume)" mcp --root "$PWD"
 
 Per altri client MCP configura il percorso di Illume come comando e
-`["mcp"]` come argomenti. Il server comunica tramite stdin e stdout.
+`mcp --root CARTELLA` come argomenti. Ripeti `--root` per più cartelle. Senza
+`--root` vale la cartella corrente. I progetti HyperFrames e Remotion richiedono
+anche `--allow-projects`. Il server comunica tramite stdin e stdout.
 Non apre porte di rete. Usa solo client e ricette affidabili. Il processo
 ha gli stessi permessi sui file dell'utente. Usa percorsi assoluti.
 
 | Strumento | Argomenti | Risultato |
 | --- | --- | --- |
+| `guide` | `topic` facoltativo | Come scrivere una ricetta, in inglese |
+| `check` | `recipe` | Errori e testi poco leggibili |
+| `frame` | `recipe`, `seconds`, `edit` facoltativo | Un fotogramma JPEG |
+| `sheet` | `recipe` | Un'immagine con i fotogrammi principali |
+| `loudness` | `movie` (anche una ricetta) | LUFS e picco reale |
+| `preview` | `recipe`, `seconds` e `edit` facoltativi | Anteprima della ricetta nel lettore |
 | `review` | `movie`, `seconds` facoltativo | Apre il lettore o cambia filmato |
 | `status`, `play`, `pause` | Nessuno | Stato del lettore |
 | `seek` | `seconds` | Posizione richiesta |
 | `notes` | `movie` | Note salvate, anche a lettore chiuso |
+| `wait_notes` | `movie`, `seconds` facoltativo | Prossima nota senza risposta e `token` |
+| `reply` | `movie`, `token`, `text` | Risposta sotto la nota |
+| `voices` | `movie`, `output` | WAV stereo dalla media di due microfoni |
+| `isolate` | `movie`, `output`, `strength` facoltativo | WAV stereo con la sola voce |
 | `pauses` | `movie`, `output` | Nuova ricetta JSON accanto al filmato |
-| `render` | `recipe`, `output` | Nuovo file MOV o M4A |
+| `render` | `recipe`, `output` | Nuovo file MOV, MP4 o M4A |
 
 Per verificare il protocollo usa `python3 verify-mcp.py .build/release/illume`.
 Aggiungi il percorso di un filmato con audio di almeno tre secondi
@@ -317,11 +455,18 @@ Il test cambia il filmato nella finestra attiva e avvia l'audio per un secondo.
   con `"pqLUT":"transfer.cube"`. La seconda via applica il cubo nel dominio
   del segnale PQ prima delle scritte. Non usare il campo lut per tale cubo.
   Illume usa HEVC Main 10 e curva 14 per MOV e MP4. Verifica il file finale.
-  Sono disponibili sovrimpressioni statiche e testi.
+  Accetta testi, immagini e video sovrapposti SDR.
 - Per uniformare una sigla SDR Rec.709 a una puntata PQ, esportala prima con
   `"mode":"pq","convertSDR":true`. Il file intermedio usa HEVC Main 10.
 - [Esempi di titolo e sottotitoli](Examples/TalkingHead/README.md).
   Il test completo `verify-mcp.py` richiede un video con audio stereo.
+
+## Conversione
+
+`illume convert input.mov piccolo.mp4 720` riduce un filmato a 720p in HEVC. Usa
+`1080` per 1080p e aggiungi una qualità fino a 1 (predefinita 0.6), per esempio
+`illume convert input.mov piccolo.mp4 1080 0.65`. I filmati verticali restano
+verticali. HDR e colore a 10 bit sono conservati.
 
 ## Anteprima senza esportazione
 
