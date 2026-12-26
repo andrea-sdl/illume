@@ -18,8 +18,18 @@ cd "$(dirname "$0")"
 bin=.build/release
 
 swift --version
-swift test -c release
-swift build -c release
+# The tests need a build of their own, because @testable changes how every module compiles.
+# In separate folders the two builds can run together and neither replaces the other.
+build_log="$(mktemp)"
+swift build -c release >"$build_log" 2>&1 &
+build=$!
+trap 'kill "$build" 2>/dev/null || true; rm -f "$build_log"' EXIT
+swift test -c release --scratch-path .build/testing
+if ! wait "$build"; then
+  cat "$build_log" >&2
+  exit 1
+fi
+cat "$build_log"
 "$bin/illume" --version
 test -x "$bin/illume-focus"
 test -x "$bin/illume-stabilize"
