@@ -71,7 +71,8 @@ final class TimelineTests: XCTestCase {
         try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: root.appendingPathComponent(name))
     }
 
-    private func tone(_ name: String, seconds: Double, amplitude: Double, from start: Double = 0) throws {
+    private func tone(_ name: String, seconds: Double, amplitude: Double, from start: Double = 0,
+                      settings: [String: Any]? = nil) throws {
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
         let count = Int(seconds * 48000)
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)))
@@ -81,7 +82,19 @@ final class TimelineTests: XCTestCase {
                 buffer.floatChannelData?[channel][frame] = Double(frame) < start * 48000 ? 0 : Float(amplitude * sin(2 * .pi * 997 * Double(frame) / 48000))
             }
         }
-        try AVAudioFile(forWriting: root.appendingPathComponent(name), settings: format.settings).write(from: buffer)
+        try AVAudioFile(forWriting: root.appendingPathComponent(name), settings: settings ?? format.settings).write(from: buffer)
+    }
+
+    /// Lossless sound that opens like any other file but cannot be decoded.
+    private func damagedTone(_ name: String) throws {
+        try tone(name, seconds: 1, amplitude: 0.25, settings: [AVFormatIDKey: kAudioFormatAppleLossless, AVSampleRateKey: 48000,
+                                                              AVNumberOfChannelsKey: 2, AVEncoderBitDepthHintKey: 16])
+        let file = root.appendingPathComponent(name)
+        var data = try Data(contentsOf: file)
+        let box = try XCTUnwrap(data.range(of: Data("mdat".utf8)))
+        let size = data[(box.lowerBound - 4)..<box.lowerBound].reduce(0) { $0 << 8 | Int($1) }
+        for index in box.upperBound..<(box.lowerBound - 4 + size) { data[index] ^= 0xA5 }
+        try data.write(to: file)
     }
 
     /// Colors at points given as fractions of the frame, from the top left.
@@ -211,6 +224,52 @@ final class TimelineTests: XCTestCase {
                                  (#"{"file":"music.wav","audio":{"ducking":\#(settings)}}"#, "Ducking needs")] {
             let error = try await check(recipe(#""clips":[{"duration":4}],"audioTracks":[\#(track)]"#)).errors.first?.message ?? "nothing"
             XCTAssertTrue(error.contains(message), error)
+        }
+    }
+
+    func testPicturesNeedNoSoundMix() async throws {
+        try tone("voice.wav", seconds: 1, amplitude: 0.25)
+        try tone("music.wav", seconds: 4, amplitude: 0.25)
+        try damagedTone("damaged.m4a")
+        let settings = #"{"thresholdDB":-40,"floor":0.1,"attack":0.05,"hold":0.05,"release":0.05}"#
+        func ducked(under voice: String) throws -> URL {
+            try recipe(#""clips":[{"duration":4}],"audioTracks":[{"file":"\#(voice)","voice":true},{"file":"music.wav","audio":{"ducking":\#(settings)}}]"#)
+        }
+        func frame(_ preview: LumeKit.Preview) async throws -> Data {
+            var data = Data()
+            try await preview.frames(start: 1, count: 1, step: 1) { data = $1 }
+            return data
+        }
+        let file = try ducked(under: "voice.wav")
+        let full = try await Preview(file), silent = try await Preview(file, silent: true)
+        XCTAssertNotNil(full.timeline.mix, "Playback needs the mix")
+        XCTAssertEqual(silent.timeline.asset.duration, full.timeline.asset.duration)
+        let expected = try await frame(full), found = try await frame(silent)
+        XCTAssertEqual(found, expected)
+
+        let damaged = try ducked(under: "damaged.m4a")
+        let picture = try await frame(Preview(damaged, silent: true))
+        XCTAssertEqual(picture, expected, "A picture must not decode the sound")
+        let report = try await check(damaged)
+        XCTAssertFalse(report.ok, "Check still decodes the sound")
+    }
+
+    func testPicturesStillReportAudioMistakes() async throws {
+        try tone("voice.wav", seconds: 1, amplitude: 0.25)
+        let settings = #"{"thresholdDB":-40,"floor":0.1,"attack":0,"hold":0.05,"release":0.05}"#
+        for (audio, message) in [(#""audio":{"volume":0.5}"#, "Missing main audio"),
+                                 (#""audioTracks":[{"file":"voice.wav","audio":{"volume":2}}]"#, "Invalid volume"),
+                                 (#""audioTracks":[{"file":"voice.wav","audio":{"fadeIn":2}}]"#, "Invalid volume or audio fade"),
+                                 (#""audioTracks":[{"file":"voice.wav","audio":{"keyframes":[{"time":3,"volume":1}]}}]"#, "Invalid volume keyframe"),
+                                 (#""audioTracks":[{"file":"voice.wav","audio":{"ducking":\#(settings)}}]"#, "Invalid ducking settings"),
+                                 (#""audioTracks":[{"file":"voice.wav","audio":{"ducking":\#(settings.replacingOccurrences(of: #""attack":0"#, with: #""attack":1"#))}}]"#, "Ducking needs"),
+                                 (#""audioTracks":[{"file":"missing.wav"}]"#, "Cannot read missing.wav")] {
+            do {
+                _ = try await Preview(recipe(#""clips":[{"duration":4}],\#(audio)"#), silent: true)
+                XCTFail("\(message) was not reported")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains(message), "\(error) is not \(message)")
+            }
         }
     }
 
