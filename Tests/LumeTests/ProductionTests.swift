@@ -24,7 +24,8 @@ final class ProductionTests: XCTestCase {
         try check(#""mode":"sdr2020","pqLUT":"transfer.cube""#)
         try check(#""mode":"pq","convertSDR":true"#)
         XCTAssertThrowsError(try check(#""mode":"sdr","pqLUT":"transfer.cube""#))
-        for mode in ["sdr2020", "hlg", "pq"] {
+        for mode in ["copy", "sdr2020", "hlg", "pq"] {
+            XCTAssertNoThrow(try check(#""mode":"\#(mode)""#), mode)
             XCTAssertThrowsError(try check(#""mode":"\#(mode)","lut":"linear.cube""#), mode)
         }
         XCTAssertThrowsError(try check(#""mode":"hlg","convertSDR":true"#))
