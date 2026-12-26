@@ -9,6 +9,7 @@ class Illume < Formula
   bottle do
     root_url "https://github.com/andrea-sdl/illume/releases/download/v0.7.0"
     sha256 arm64_golden_gate: "75991a26ff029b0bd3cef76d10846d198294f8f6e734f674f4db386e67a7765e"
+    sha256 arm64_tahoe:       "fc2074b2faca633c2551300f04efb77c1fc7577db40b72c16128c32ded2cff0f"
   end
 
   depends_on xcode: ["26.0", :build]
