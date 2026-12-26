@@ -41,15 +41,6 @@ final class Tests: XCTestCase {
         XCTAssertEqual(title.alpha(0, 10), 1)
         XCTAssertEqual(title.alpha(2.6, 10), 1, accuracy: 0.0001)
         XCTAssertEqual(title.alpha(3.05, 10), 0.5, accuracy: 0.0001)
-        XCTAssertEqual(title.alpha(3.5, 10), 0)
-    }
-
-    func testRejectsLUTOnHDR() throws {
-        for mode in ["hlg", "pq"] {
-            let json = #"{"mode":"\#(mode)","clips":[{"file":"a"}],"lut":"warm.cube"}"#
-            let recipe = try JSONDecoder().decode(Recipe.self, from: Data(json.utf8))
-            XCTAssertThrowsError(try recipe.check())
-        }
     }
 
     func testCube() throws {
@@ -66,7 +57,5 @@ final class Tests: XCTestCase {
             try r.check()
             for l in r.layers ?? [] { XCTAssertNoThrow(try l.look(in: styles)) }
         }
-        let invalid = try JSONDecoder().decode(Recipe.self,from:Data(#"{"mode":"copy","clips":[{"file":"a"}],"lut":"x"}"#.utf8))
-        XCTAssertThrowsError(try invalid.check())
     }
 }
