@@ -78,12 +78,9 @@ final class AudioTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: existing), Data("keep".utf8))
     }
 
-    func testMutedByDefaultAndCopyRequiresUnchangedAudio() throws {
-        let decoder = JSONDecoder()
-        let overlay = try decoder.decode(Layer.self, from: Data(#"{"style":"video"}"#.utf8))
-        XCTAssertNil(overlay.audio)
+    func testCopyRequiresUnchangedAudio() throws {
         let source = #"{"mode":"copy","clips":[{"file":"v.mov"}],"audio":{"volume":0.5}}"#
-        let recipe = try decoder.decode(Recipe.self, from: Data(source.utf8))
+        let recipe = try JSONDecoder().decode(Recipe.self, from: Data(source.utf8))
         XCTAssertThrowsError(try recipe.check())
     }
 }

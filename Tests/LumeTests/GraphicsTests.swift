@@ -97,9 +97,9 @@ final class GraphicsTests: XCTestCase {
         #!/bin/sh
         echo run >> "$PWD/../runs"
         mkdir -p .hyperframes renders && date > .hyperframes/log && date > renders/old.mov
-        if grep -q broken index.html; then echo "Line 3 is broken"; echo "    at main (index.js:1)"; exit 2; fi
         while [ "$1" != --output ]; do shift; done
         cp index.html "$2"
+        if grep -q broken index.html; then echo "Line 3 is broken"; echo "    at main (index.js:1)"; exit 2; fi
         """, to: "node_modules/.bin/hyperframes", executable: true)
         let cache = root.appendingPathComponent("cache")
         let access = GraphicsAccess(allowed: true)

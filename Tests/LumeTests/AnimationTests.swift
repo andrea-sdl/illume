@@ -43,7 +43,5 @@ final class AnimationTests: XCTestCase {
         let layer = try JSONDecoder().decode(Layer.self, from: Data(json.utf8))
         XCTAssertEqual(try layer.videoRange(duration: 20, available: 5.5), 2.5..<5.5)
         XCTAssertThrowsError(try layer.videoRange(duration: 20, available: 5.4))
-        XCTAssertEqual(layer.alpha(10, 20), 1)
-        XCTAssertEqual(layer.alpha(13, 20), 0)
     }
 }

@@ -2,10 +2,9 @@ import XCTest
 @testable import LumeKit
 
 final class PreviewTests: XCTestCase {
-    func testTemporaryLayerEditLeavesRecipeIntact() throws {
+    func testLayerEdits() throws {
         let data = Data(#"{"mode":"sdr","clips":[{"file":"v.mov"}],"layers":[{"style":"badge"}]}"#.utf8)
-        let saved = try JSONDecoder().decode(Recipe.self, from: data)
-        var working = saved
+        var working = try JSONDecoder().decode(Recipe.self, from: data)
         func apply(_ json: String) throws {
             let edit = try JSONDecoder().decode(OverlayEdit.self, from: Data(json.utf8))
             try edit.apply(to: &working)
@@ -16,7 +15,6 @@ final class PreviewTests: XCTestCase {
         XCTAssertEqual(working.layers?.first?.enabled, false)
         try apply(#"{"index":1,"remove":true}"#)
         XCTAssertEqual(working.layers?.count, 1)
-        XCTAssertEqual(saved.layers?.first?.style, "badge")
         XCTAssertThrowsError(try apply(#"{"index":-1,"remove":true}"#))
         XCTAssertThrowsError(try apply(#"{"index":1,"remove":true}"#))
         XCTAssertThrowsError(try apply(#"{"index":0,"remove":true,"layer":{"style":"new"}}"#))

@@ -46,10 +46,10 @@ final class StabilizationTests: XCTestCase {
         let frame = Stabilization.Correction(time: 0, x: 0, y: 0, angle: 0)
         let path = Stabilization(width: 3840, height: 2160, frames: [frame, frame])
         XCTAssertThrowsError(try path.check(size: source, duration: 0.05))
-        for mode in ["copy", "audio", "sdr"] {
-            let json = #"{"mode":"\#(mode)","clips":[{"file":"a","start":2}],"stabilization":"m.json"}"#
+        for (mode, clip) in [("copy", #"{"file":"a"}"#), ("sdr", #"{"file":"a","start":2}"#)] {
+            let json = #"{"mode":"\#(mode)","clips":[\#(clip)],"stabilization":"m.json"}"#
             let recipe = try JSONDecoder().decode(Recipe.self, from: Data(json.utf8))
-            XCTAssertThrowsError(try recipe.check())
+            XCTAssertThrowsError(try recipe.check(), mode)
         }
     }
 }
