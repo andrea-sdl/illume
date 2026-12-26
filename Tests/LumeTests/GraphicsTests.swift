@@ -4,6 +4,14 @@ import XCTest
 @testable import illume
 @testable import LumeKit
 
+private extension GraphicsProject {
+    /// Renders as the only layer of a recipe.
+    func movie(access: GraphicsAccess, cache: URL) async throws -> URL {
+        var fingerprints = [URL: String]()
+        return try await movie(access: access, cache: cache, fingerprints: &fingerprints)
+    }
+}
+
 final class GraphicsTests: XCTestCase {
     private var root = URL(fileURLWithPath: "/")
     private let manager = FileManager.default
@@ -126,6 +134,85 @@ final class GraphicsTests: XCTestCase {
         XCTAssertEqual(try manager.contentsOfDirectory(atPath: cache.path).count, 2, "Left a partial movie")
     }
 
+    /// Stands in for HyperFrames. Copies the chosen composition and logs each run.
+    private func installCopyingTool(also command: String = "") throws {
+        try write("""
+        #!/bin/sh
+        while [ $# -gt 0 ]; do
+          case "$1" in --output) output="$2";; --composition) page="$2";; esac
+          shift
+        done
+        echo "$page" >> "$PWD/../runs"
+        cp "$page" "$output"
+        \(command)
+        """, to: "node_modules/.bin/hyperframes", executable: true)
+    }
+
+    private func runs() throws -> [String] {
+        try String(contentsOf: root.appendingPathComponent("runs"), encoding: .utf8).split(separator: "\n").map(String.init)
+    }
+
+    func testLayersOfOneProjectKeepTheirOwnMovies() async throws {
+        try write("A", to: "intro/a.html")
+        try write("B", to: "intro/b.html")
+        try installCopyingTool()
+        let cache = root.appendingPathComponent("cache")
+        func shown() async throws -> [String] {
+            var cut = try recipe(["a", "b", "a"].map { #"{"project":"intro","composition":"\#($0).html","end":1}"# }.joined(separator: ","))
+            try await cut.renderGraphics(root: root, duration: 1, access: GraphicsAccess(allowed: true), cache: cache)
+            return try (cut.layers ?? []).map { try String(contentsOf: XCTUnwrap($0.rendered), encoding: .utf8) }
+        }
+        let first = try await shown(), second = try await shown()
+        XCTAssertEqual(first, ["A", "B", "A"])
+        XCTAssertEqual(second, first)
+        XCTAssertEqual(try runs(), ["a.html", "b.html"])
+    }
+
+    func testLaterLayersSeeFilesThatChangedDuringARender() async throws {
+        try write("A", to: "intro/a.html")
+        try write("old", to: "other/b.html")
+        // Rendering the first project also edits the second one.
+        try installCopyingTool(also: #"[ "$page" = a.html ] && echo changed > ../other/b.html; exit 0"#)
+        let cache = root.appendingPathComponent("cache")
+        let access = GraphicsAccess(allowed: true)
+        // The old version of the second project is already in the cache.
+        _ = try await project("other", composition: "b.html").movie(access: access, cache: cache)
+        var cut = try recipe(#"""
+        {"project":"other","composition":"b.html","end":1},{"project":"intro","composition":"a.html","end":1},
+        {"project":"other","composition":"b.html","end":1}
+        """#)
+        try await cut.renderGraphics(root: root, duration: 1, access: access, cache: cache)
+        let shown = try (cut.layers ?? []).map { try String(contentsOf: XCTUnwrap($0.rendered), encoding: .utf8) }
+        XCTAssertEqual(shown, ["old", "A", "changed\n"])
+    }
+
+    func testAnEditBetweenLayersIsNotStoredAsTheOldVersion() async throws {
+        try write("A", to: "intro/a.html")
+        try write("old", to: "intro/b.html")
+        try installCopyingTool()
+        let cache = root.appendingPathComponent("cache"), page = root.appendingPathComponent("intro/b.html")
+        let access = GraphicsAccess(allowed: true)
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        try manager.setAttributes([.modificationDate: date], ofItemAtPath: page.path)
+        let title = try project(composition: "a.html"), name = try project(composition: "b.html")
+        let movie = try await title.movie(access: access, cache: cache)
+
+        var fingerprints = [URL: String]()
+        let reused = try await title.movie(access: access, cache: cache, fingerprints: &fingerprints)
+        XCTAssertEqual(reused, movie)
+        try write("new", to: "intro/b.html")
+        let again = try await title.movie(access: access, cache: cache, fingerprints: &fingerprints)
+        XCTAssertEqual(again, movie, "Layers that are already rendered share one reading of the project")
+        let new = try await name.movie(access: access, cache: cache, fingerprints: &fingerprints)
+        XCTAssertEqual(try String(contentsOf: new, encoding: .utf8), "new")
+
+        // Going back to the first version, as a restored backup does, must not show the edit.
+        try write("old", to: "intro/b.html")
+        try manager.setAttributes([.modificationDate: date], ofItemAtPath: page.path)
+        let old = try await name.movie(access: access, cache: cache)
+        XCTAssertEqual(try String(contentsOf: old, encoding: .utf8), "old")
+    }
+
     func testSkipsGraphicsThatAreOffScreen() throws {
         let layers = #"{"project":"a","end":2},{"project":"b","start":2,"end":4},{"project":"c","start":5},{"style":"s"}"#
         func shown(_ first: Double, _ last: Double, fps: String = "30") throws -> [Int] {
@@ -177,6 +264,28 @@ final class GraphicsTests: XCTestCase {
         let after = try await Preview.version(of: path)
         XCTAssertNotEqual(after, before)
         XCTAssertEqual(try Preview.projects(in: path), ["intro"])
+    }
+
+    func testPreviewVersionFollowsEveryLayer() async throws {
+        for file in ["intro/a.html", "intro/dist/b.html", "titles/index.html"] { try write("", to: file) }
+        let path = root.appendingPathComponent("cut.json")
+        try write(#"""
+        {"mode":"sdr","clips":[{"file":"v.mov"}],"layers":[{"project":"intro","composition":"a.html"},
+          {"project":"intro","composition":"dist/b.html"},{"project":"titles"}]}
+        """#, to: "cut.json")
+        var versions = [try await Preview.version(of: path)]
+        let unchanged = try await Preview.version(of: path)
+        XCTAssertEqual(unchanged, versions[0])
+        try write("new", to: "titles/index.html")
+        versions.append(try await Preview.version(of: path))
+        try write("new", to: "intro/a.html")
+        versions.append(try await Preview.version(of: path))
+        // Fingerprints skip dist, but this layer can no longer be drawn.
+        try manager.removeItem(at: root.appendingPathComponent("intro/dist/b.html"))
+        versions.append(try await Preview.version(of: path))
+        try manager.removeItem(at: root.appendingPathComponent("titles"))
+        versions.append(try await Preview.version(of: path))
+        XCTAssertEqual(Set(versions).count, versions.count)
     }
 
     @MainActor func testNotesNameTheGraphic() throws {

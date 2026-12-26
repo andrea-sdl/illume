@@ -68,8 +68,14 @@ public struct Preview {
         // An unfinished recipe has no readable projects. Its own date is enough.
         if let recipe = try? recipe(path, scope: scope, edit: edit) {
             let root = path.deletingLastPathComponent()
+            var fingerprints = [URL: String]()
             for layer in recipe.layers ?? [] {
-                if let project = try? recipe.graphicsProject(layer, root: root) { parts.append((try? project.fingerprint()) ?? "") }
+                guard let project = try? recipe.graphicsProject(layer, root: root) else { continue }
+                // Read a shared project once, but keep one part per layer: its composition can
+                // disappear from a folder that the fingerprint skips.
+                let fingerprint = fingerprints[project.folder] ?? (try? project.fingerprint()) ?? ""
+                fingerprints[project.folder] = fingerprint
+                parts.append(fingerprint)
             }
         }
         return parts.joined(separator: " ")
