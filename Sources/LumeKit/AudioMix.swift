@@ -101,18 +101,15 @@ struct MixInput {
             let gain = settings.gain(at: max(0, min(duration, t-start)), duration: duration)
             return Float(gain * (duck?.gain(at: t, ranges: ranges) ?? 1))
         }
-        var previous = ticks[0]
-        var value = level(previous)
-        parameters.setVolume(value, at: CMTime(value: previous, timescale: 60000))
-        for tick in ticks.dropFirst() {
-            let next = level(tick)
-            if value != next {
-                let range = CMTimeRange(start: CMTime(value: previous, timescale: 60000),
-                                        end: CMTime(value: tick, timescale: 60000))
-                parameters.setVolumeRamp(fromStartVolume: value, toEndVolume: next, timeRange: range)
-            }
-            previous = tick
-            value = next
+        let volumes = ticks.map(level)
+        // Set the first volume before the ramps, because it would erase one that starts at the same time.
+        parameters.setVolume(volumes[0], at: CMTime(value: ticks[0], timescale: 60000))
+        // AVFoundation walks past every earlier ramp to add one, so add the last ramp first.
+        // In playing order, an hour of ducked music can take more than a minute.
+        for index in ticks.indices.dropFirst().reversed() where volumes[index-1] != volumes[index] {
+            let range = CMTimeRange(start: CMTime(value: ticks[index-1], timescale: 60000),
+                                    end: CMTime(value: ticks[index], timescale: 60000))
+            parameters.setVolumeRamp(fromStartVolume: volumes[index-1], toEndVolume: volumes[index], timeRange: range)
         }
         return parameters
     }

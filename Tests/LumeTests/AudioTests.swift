@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import LumeKit
 
@@ -24,6 +25,50 @@ final class AudioTests: XCTestCase {
         XCTAssertEqual(duck.gain(at: 0.2, ranges: ranges), 0.6, accuracy: 1e-6)
         XCTAssertEqual(duck.gain(at: 0.3, ranges: ranges), 1)
         XCTAssertEqual(duck.gain(at: 0.1, ranges: []), 1)
+    }
+
+    private func mix(_ settings: AudioSettings, start: Double = 0, duration: Double) throws -> AVAudioMixInputParameters {
+        let composition = AVMutableComposition()
+        let track = try XCTUnwrap(composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid))
+        return try MixInput(track: track, settings: settings, start: start, duration: duration).parameters(sidechain: [])
+    }
+
+    /// The volume that plays at a time, read back from the mix.
+    private func volume(_ mix: AVAudioMixInputParameters, at time: Double) -> Double {
+        var from: Float = -1, to: Float = -1
+        var range = CMTimeRange.zero
+        guard mix.getVolumeRamp(for: CMTime(seconds: time, preferredTimescale: 60000),
+                                startVolume: &from, endVolume: &to, timeRange: &range) else { return -1 }
+        guard range.duration > .zero else { return Double(to) }
+        // Between two ramps, AVFoundation answers with the next one.
+        let progress = min(1, max(0, (time - range.start.seconds) / range.duration.seconds))
+        return Double(from) + Double(to - from) * progress
+    }
+
+    func testMixPlaysTheAuthoredVolume() throws {
+        let fades = AudioSettings(volume: 0.8, fadeIn: 1, fadeOut: 2, keyframes: nil, ducking: nil)
+        let keys = AudioSettings(volume: nil, fadeIn: nil, fadeOut: nil, keyframes: [
+            .init(time: 0, volume: 0.2), .init(time: 0.5, volume: 1), .init(time: 0.505, volume: 0.1),
+            .init(time: 2, volume: 0.1), .init(time: 3, volume: 0.6), .init(time: 4, volume: 0)
+        ], ducking: nil)
+        for settings in [fades, keys] {
+            for start in [0, 1.5] {
+                let mix = try mix(settings, start: start, duration: 4)
+                for time in stride(from: 0.0025, to: 4, by: 0.005) {
+                    XCTAssertEqual(volume(mix, at: start + time), settings.gain(at: time, duration: 4), accuracy: 1e-4,
+                                   "\(time) seconds after \(start)")
+                }
+            }
+        }
+    }
+
+    func testLongVolumeChangesStayFast() throws {
+        let keys = AudioSettings(volume: 0, fadeIn: nil, fadeOut: nil, keyframes: [.init(time: 200, volume: 1)], ducking: nil)
+        let start = clock()
+        let mix = try mix(keys, duration: 200)
+        // 20,000 ramps take a few hundredths of a second, or half a minute in playing order.
+        XCTAssertLessThan(Double(clock() - start) / Double(CLOCKS_PER_SEC), 5)
+        XCTAssertEqual(volume(mix, at: 150), 0.75, accuracy: 1e-4)
     }
 
     func testInvalidAudioAutomation() {
