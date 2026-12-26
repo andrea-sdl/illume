@@ -297,6 +297,97 @@ final class TimelineTests: XCTestCase {
         XCTAssertTrue(denied.contains("--allow-projects"), "Skipping a project must not skip the question")
     }
 
+    /// A stream reads nearby frames in one pass. Moving parts must not snap to the timeline's frame rate.
+    func testStreamMatchesSingleFrames() async throws {
+        let (red, green, blue) = (red, green, blue)
+        try await movie("flicker.mov", width: 320, height: 180, frames: 60) { frame, right in right ? blue : (frame % 2 == 0 ? red : green) }
+        try picture("dot.png", width: 100, height: 100, color: [255, 255, 255])
+        let zoom = #""zooms":[{"time":0.1,"left":0.6,"top":0.2,"width":0.3,"height":0.3,"move":0.8}]"#
+        let layers = #""layers":[{"style":"dot","file":"dot.png","keyframes":[{"time":0,"x":-0.4},{"time":2,"x":0.4}]},{"style":"box","file":"flicker.mov","start":0.5,"end":1.7}]"#
+        let styles = #"{"dot":{"kind":"image","x":0.4,"y":0.4,"width":0.2,"height":0.2},"box":{"kind":"video","x":0.7,"y":0,"width":0.3,"height":0.3}}"#
+        let movies = try recipe(#""clips":[{"file":"flicker.mov","end":1.01,\#(zoom)},{"file":"flicker.mov","start":0.4}],\#(layers)"#, styles: styles)
+        let still = try recipe(#""clips":[{"duration":1},{"file":"dot.png","duration":1.5}],\#(layers)"#, styles: styles)
+        for (file, start, step) in [(movies, 0.0, 0.0333333), (movies, 0.21, 0.033), (movies, 0.3, 0.1), (still, 0.207, 0.041)] {
+            let preview = try await Preview(file)
+            var stream = [(time: Double, picture: Data)]()
+            try await preview.frames(start: start, count: 14, step: step) { stream.append(($0, $1)) }
+            XCTAssertEqual(stream.count, 14)
+            for (index, frame) in stream.enumerated() {
+                try await preview.frames(start: start + Double(index) * step, count: 1, step: 1) { time, picture in
+                    XCTAssertEqual(frame.time, time)
+                    XCTAssertLessThan(try self.difference(frame.picture, picture), 0.2, "\(step) \(time)")
+                }
+            }
+        }
+    }
+
+    func testReaderDrawsEveryRequestedTime() async throws {
+        let (red, blue) = (red, blue)
+        try await movie("halves.mov", width: 320, height: 180, frames: 60) { _, right in right ? blue : red }
+        let preview = try await Preview(try recipe(#""clips":[{"file":"halves.mov"}]"#))
+        for step in [0.0011, 0.033, 0.0333333, 0.1, 0.13] {
+            let times = (0..<14).map { CMTime(seconds: 0.1 + Double($0) * step, preferredTimescale: 60000) }
+            let sample = try await preview.frameGenerator(maximum: 1280).image(at: times[0]).image
+            let reader = try await FrameReader(preview.timeline, at: times, like: sample)
+            defer { reader.cancel() }
+            for time in times { XCTAssertNotNil(reader.image(at: time), "\(step) \(time.seconds)") }
+        }
+    }
+
+    /// A reader repeats the last good picture where an image generator reports the damage.
+    func testStreamReportsDamagedFrames() async throws {
+        let (red, blue) = (red, blue)
+        try await movie("damaged.mov", width: 320, height: 180, frames: 60) { frame, _ in frame % 2 == 0 ? red : blue }
+        let track = try await AVURLAsset(url: root.appendingPathComponent("damaged.mov")).loadTracks(withMediaType: .video)[0]
+        let cursor = try XCTUnwrap(track.makeSampleCursor(presentationTimeStamp: CMTime(value: 30, timescale: 30)))
+        let place = cursor.currentSampleStorageRange
+        let file = try FileHandle(forUpdating: root.appendingPathComponent("damaged.mov"))
+        try file.seek(toOffset: UInt64(place.offset))
+        try file.write(contentsOf: Data(repeating: 0, count: Int(place.length)))
+        try file.close()
+        let preview = try await Preview(try recipe(#""clips":[{"file":"damaged.mov"}]"#))
+        var last = 0.0
+        do {
+            try await preview.frames(start: 0.51, count: 30, step: 0.0333333) { time, _ in last = time }
+            XCTFail("The damaged frame must stop the stream")
+        } catch { XCTAssertEqual(last, 1, accuracy: 0.04) }
+    }
+
+    func testStreamStopsWhenCancelledOrRefused() async throws {
+        let preview = try await Preview(try recipe(#""clips":[{"duration":2}]"#))
+        var shown = 0
+        do {
+            try await preview.frames(start: 0, count: 30, step: 0.033) { _, _ in
+                shown += 1
+                if shown == 5 { throw Failure("closed") }
+            }
+            XCTFail("A closed output must stop the stream")
+        } catch { XCTAssertEqual("\(error)", "closed") }
+        XCTAssertEqual(shown, 5)
+
+        let task = Task {
+            var count = 0
+            do {
+                try await preview.frames(start: 0, count: 30, step: 0.033) { _, _ in
+                    count += 1
+                    if count == 5 { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+            } catch is CancellationError { return count }
+            return -1
+        }
+        let count = try await task.value
+        XCTAssertEqual(count, 5)
+    }
+
+    /// The average change of a color channel, from 0 to 255.
+    private func difference(_ first: Data, _ second: Data) throws -> Double {
+        let bitmaps = try [first, second].map { try XCTUnwrap(NSBitmapImageRep(data: $0)) }
+        let count = bitmaps[0].bytesPerRow * bitmaps[0].pixelsHigh
+        XCTAssertEqual(count, bitmaps[1].bytesPerRow * bitmaps[1].pixelsHigh)
+        let (a, b) = (try XCTUnwrap(bitmaps[0].bitmapData), try XCTUnwrap(bitmaps[1].bitmapData))
+        return Double((0..<count).reduce(0) { $0 + abs(Int(a[$1]) - Int(b[$1])) }) / Double(count)
+    }
+
     func testSheet() async throws {
         let file = try recipe(#""clips":[{"duration":1},{"duration":1}]"#)
         let sheet = try await Preview(file).sheet()
