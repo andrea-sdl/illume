@@ -128,11 +128,15 @@ enum MCP {
         Tool("render", "Render a trusted local recipe into a new MOV, MP4 or M4A file. Run check first. Layers can name a HyperFrames or Remotion project folder if the user started the server with --allow-projects.", ["recipe", "output"])
     ]
 
+    /// How many recent calls the server keeps before it stops reading ahead, so a client cannot fill memory.
+    private static let callLimit = 64
+
     static func serve(scope: MediaScope, allowProjects: Bool) async throws {
-        var current: (id: NSObject, task: Task<Void, Never>)?
+        // Recent calls in order, including finished ones. Each waits for the one before it.
+        var calls = [(id: NSObject, task: Task<Void, Never>)]()
         var bytes = Data()
         var overflow = false
-        // Keep reading while one export runs so a client can cancel it.
+        // Keep reading while calls run so a client can ping and cancel, even with more calls waiting.
         for try await byte in FileHandle.standardInput.bytes {
             if byte != 10 {
                 if bytes.count < 1024 * 1024 { bytes.append(byte) }
@@ -145,27 +149,35 @@ enum MCP {
             let method = request?["method"] as? String
             if !overflow, method == "notifications/cancelled",
                let params = request?["params"] as? Object, let id = params["requestId"] as? NSObject {
-                if current?.id == id { current?.task.cancel() }
+                calls.last { $0.id == id }?.task.cancel()
                 continue
             }
-            if !overflow, method == "tools/call", let id = request?["id"] as? NSObject {
-                await current?.task.value
+            let tool = (request?["params"] as? Object)?["name"] as? String
+            // The guide is fixed text, so it needs no place in the order. Other calls can depend on earlier ones.
+            if !overflow, method == "tools/call", tool != "guide", let id = request?["id"] as? NSObject {
+                if calls.count == callLimit { await calls.removeFirst().task.value }
+                let previous = calls.last?.task
                 let task = Task.detached {
+                    await previous?.value
+                    if Task.isCancelled { return }
                     let result = await respond(line, scope: scope, allowProjects: allowProjects)
                     if !Task.isCancelled { send(result) }
                 }
-                current = (id, task)
+                calls.append((id, task))
             } else {
                 send(await respond(line, scope: scope, allowProjects: allowProjects))
             }
         }
-        await current?.task.value
+        await calls.last?.task.value
     }
+
+    private static let output = NSLock()
 
     private static func send(_ reply: Object?) {
         guard let reply, var bytes = try? JSONSerialization.data(withJSONObject: reply) else { return }
         bytes.append(10)
-        FileHandle.standardOutput.write(bytes)
+        // A call and the reader can reply at the same time.
+        output.withLock { FileHandle.standardOutput.write(bytes) }
     }
 
     private static func respond(_ line: String, scope: MediaScope, allowProjects: Bool) async -> Object? {
