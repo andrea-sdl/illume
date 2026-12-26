@@ -12,14 +12,14 @@ struct VideoLayer {
     /// Standard color placed on an HDR timeline.
     let graded: Bool
 
-    init(_ layer: Layer, in composition: AVMutableComposition, root: URL,
+    init(_ layer: Layer, in composition: AVMutableComposition, library: MediaLibrary,
          duration: Double, mode: Mode) async throws {
         guard let file = layer.project ?? layer.file, !file.isEmpty else { throw Failure("Missing overlay video") }
         let source: AVURLAsset
         if let rendered = layer.rendered {
             source = AVURLAsset(url: rendered, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         } else {
-            source = try await openMedia(file, root: root)
+            source = try await library.open(file)
         }
         guard let track = try await source.loadTracks(withMediaType: .video).first else {
             throw Failure("No overlay video track: \(file)")

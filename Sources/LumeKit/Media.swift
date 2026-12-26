@@ -10,8 +10,24 @@ private func mediaCache() throws -> URL {
     return folder
 }
 
+/// The movies and sounds of one timeline. A file cut into many clips is opened once.
+/// Each timeline has its own, so a file that changes is read again for the next one.
+final class MediaLibrary {
+    private let root: URL
+    private var assets = [String: AVURLAsset]()
+
+    init(root: URL) { self.root = root }
+
+    func open(_ name: String) async throws -> AVURLAsset {
+        if let asset = assets[name] { return asset }
+        let asset = try await openMedia(name, root: root)
+        assets[name] = asset
+        return asset
+    }
+}
+
 /// Opens a movie or sound named in a recipe.
-func openMedia(_ name: String, root: URL) async throws -> AVURLAsset {
+private func openMedia(_ name: String, root: URL) async throws -> AVURLAsset {
     let file = root.appendingPathComponent(name)
     try require(FileManager.default.isReadableFile(atPath: file.path), "Cannot read \(name)")
     let asset = AVURLAsset(url: file, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])

@@ -138,13 +138,13 @@ func makeAudioMix(_ asset: AVMutableComposition, main: AVCompositionTrack?, voic
 }
 
 /// Places the recipe's audio tracks and returns the ones that count as voices.
-func addAudioTracks(_ tracks: [AudioTrack], to asset: AVMutableComposition, root: URL,
+func addAudioTracks(_ tracks: [AudioTrack], to asset: AVMutableComposition, library: MediaLibrary,
                     duration: Double) async throws -> (inputs: [MixInput], voices: [AVCompositionTrack]) {
     var inputs = [MixInput]()
     var voices = [AVCompositionTrack]()
     for track in tracks {
         try Task.checkCancellation()
-        let source = try await openMedia(track.file, root: root)
+        let source = try await library.open(track.file)
         guard let sound = try await selectAudio(source, preferStereo: true) else { throw Failure("No audio: \(track.file)") }
         let available = try await sound.load(.timeRange)
         let start = track.start ?? 0, offset = track.sourceStart ?? 0
