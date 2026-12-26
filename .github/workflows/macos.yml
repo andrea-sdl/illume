@@ -15,7 +15,36 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # Tags skip these steps, so a release is always checked on a clean build.
+      - name: Prepare to reuse the last build
+        id: build
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        run: |
+          python3 .github/scripts/stamp-files.py
+          echo "image=build-$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - name: Restore the last build
+        id: cache
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .build
+            ~/Library/Caches/org.swift.swiftpm/manifests
+          key: ${{ steps.build.outputs.image }}-${{ steps.build.outputs.tree }}
+          restore-keys: ${{ steps.build.outputs.image }}-
       - run: ./check.sh
       - name: Check release version
         if: startsWith(github.ref, 'refs/tags/')
         run: test "$GITHUB_REF_NAME" = "v$(.build/release/illume --version | cut -d' ' -f2)"
+      # Pull requests only read the cache, so main decides what later runs start from.
+      - name: Save the build
+        if: >-
+          github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/')
+          && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .build
+            ~/Library/Caches/org.swift.swiftpm/manifests
+          key: ${{ steps.cache.outputs.cache-primary-key }}
