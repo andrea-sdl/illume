@@ -128,6 +128,8 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     var cursor = CMTime.zero, canvas = CGSize.zero, hasAudio = false
     var firstTransfer: String?
     var segments = [Segment]()
+    // Read before the movies open, to notice one that changes while Illume works.
+    let sources = spec.followSpeakers == true ? sourceStates(spec.clips, root: root) : nil
     // Clips on an SDR timeline can differ, because each one is placed on the frame by itself.
     let flexible = spec.mode == .sdr
     for clip in spec.clips {
@@ -241,7 +243,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     var overlays = [MixInput]()
     if !audioOnly && spec.mode != .copy {
         try await spec.renderGraphics(root: root, duration: cursor.seconds, access: graphics)
-        (composition, overlays) = try await render(asset, spec, root, canvas, segments: segments)
+        (composition, overlays) = try await render(asset, spec, root, canvas, segments: segments, sources: sources)
     }
     let added = try await addAudioTracks(spec.audioTracks ?? [], to: asset, root: root, duration: cursor.seconds)
     overlays += added.inputs

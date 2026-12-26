@@ -2,8 +2,8 @@ import AVFoundation
 import AppKit
 import CoreImage
 
-/// Movies Illume makes for itself. Unused ones are deleted after 30 days.
-private func mediaCache() throws -> URL {
+/// Files Illume makes for itself. Unused ones are deleted after 30 days.
+func mediaCache() throws -> URL {
     let folder = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         .appendingPathComponent("Illume/media")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

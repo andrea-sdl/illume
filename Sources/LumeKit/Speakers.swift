@@ -20,9 +20,66 @@ private func detect(_ image: CGImage) throws -> [SpeakerSample?] {
     return row
 }
 
+/// The analysis reads every part of the timeline, so keep the shots until the picture changes.
+/// `sources` is the state of the movies before they were opened. Without it nothing is kept.
+/// A cache that cannot be read or written only costs time.
+func speakerPath(_ asset: AVComposition, clips: [Clip], root: URL, sources: [String]?, cache: URL? = nil,
+                 analyze: (AVAsset) async throws -> [Shot] = findSpeakers) async throws -> [Shot] {
+    guard let sources, let cache = try? cache ?? mediaCache() else { return try await analyze(asset) }
+    let saved = cache.appendingPathComponent(speakerKey(asset, sources: sources) + ".json")
+    if reuse(saved), let shots: [Shot] = try? load(saved), usable(shots, duration: asset.duration.seconds) { return shots }
+    let shots = try await analyze(asset)
+    // A movie replaced during the analysis would leave shots that match neither version.
+    guard sourceStates(clips, root: root) == sources else { return shots }
+    try? JSONEncoder().encode(shots).write(to: saved, options: .atomic)
+    removeOldMovies(in: cache)
+    return shots
+}
+
+/// Path, size and dates of each movie. The attribute date also changes when another file takes
+/// its place and keeps the old size and modification date.
+func sourceStates(_ clips: [Clip], root: URL) -> [String]? {
+    let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .attributeModificationDateKey]
+    var states = [String]()
+    for clip in clips where clip.isMovie {
+        let file = root.appendingPathComponent(clip.file ?? "").resolvingSymlinksInPath()
+        guard let info = try? file.resourceValues(forKeys: keys), let size = info.fileSize,
+              let modified = info.contentModificationDate, let changed = info.attributeModificationDate else { return nil }
+        states.append("\(file.path)\t\(size)\t\(modified.timeIntervalSince1970)\t\(changed.timeIntervalSince1970)")
+    }
+    return states
+}
+
+/// Everything the analysis depends on. Text, styles and sound stay out, so editing them keeps the shots.
+/// Change "speakers 1" whenever the analysis can give a different answer.
+private func speakerKey(_ asset: AVComposition, sources: [String]) -> String {
+    // Vision can change with macOS, or with the SDK that built Illume.
+    var parts = ["speakers 1", ProcessInfo.processInfo.operatingSystemVersionString,
+                 String(VNDetectFaceLandmarksRequest.defaultRevision)] + sources
+    func text(_ range: CMTimeRange) -> String {
+        "\(range.start.value)/\(range.start.timescale) \(range.duration.value)/\(range.duration.timescale)"
+    }
+    // Sound can end after the picture, and the analysis runs to the end of the timeline.
+    parts.append("\(asset.duration.value)/\(asset.duration.timescale)")
+    for track in asset.tracks(withMediaType: .video) {
+        parts.append("\(track.preferredTransform)")
+        for segment in track.segments {
+            parts.append("\(segment.sourceURL?.path ?? "")\t\(segment.sourceTrackID)\t"
+                         + text(segment.timeMapping.source) + "\t" + text(segment.timeMapping.target))
+        }
+    }
+    return digest(parts)
+}
+
+/// A damaged file can still be valid JSON.
+private func usable(_ shots: [Shot], duration: Double) -> Bool {
+    guard shots.first?.time == 0, let last = shots.last, last.time < duration else { return false }
+    return shots.allSatisfy { (0...1).contains($0.center) } && zip(shots, shots.dropFirst()).allSatisfy { $0.time < $1.time }
+}
+
 // Two seated speakers, one on each side. Sample the edited timeline so all
 // positions are relative to playback, even when the reel joins several cuts.
-func speakerPath(_ asset: AVAsset) async throws -> [Shot] {
+private func findSpeakers(_ asset: AVAsset) async throws -> [Shot] {
     let generator = AVAssetImageGenerator(asset: asset)
     generator.appliesPreferredTrackTransform = true
     generator.maximumSize = CGSize(width: 960, height: 540)

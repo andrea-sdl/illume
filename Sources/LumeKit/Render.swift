@@ -172,7 +172,8 @@ extension Look {
         return CGRect(x: x * canvas.width, y: y * canvas.height, width: width * canvas.width, height: height * canvas.height)
     }
 }
-func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas: CGSize, segments: [Segment]) async throws -> (AVVideoComposition, [MixInput]) {
+func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas: CGSize, segments: [Segment],
+            sources: [String]?) async throws -> (AVVideoComposition, [MixInput]) {
     guard let gpu = MTLCreateSystemDefaultDevice() else { throw Failure("Metal unavailable") }
     let sdr = spec.mode == .sdr
     guard let space = colorSpace(for: spec.mode),
@@ -182,7 +183,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
         .cropped(to: CGRect(origin: .zero, size: canvas))
     let centers: [Double] = try spec.focus.map { try load(root.appendingPathComponent($0)) } ?? [0.5]
     let focus = try FocusPath(centers)
-    let shots = try await spec.followSpeakers == true ? speakerPath(asset) : spec.shots
+    let shots = try await spec.followSpeakers == true ? speakerPath(asset, clips: spec.clips, root: root, sources: sources) : spec.shots
     if let last = shots?.last {
         try require(last.time < asset.duration.seconds, "Shot outside timeline")
     }
