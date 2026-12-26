@@ -30,6 +30,8 @@ if ! wait "$build"; then
   exit 1
 fi
 cat "$build_log"
+rm -f "$build_log"
+trap - EXIT
 "$bin/illume" --version
 test -x "$bin/illume-focus"
 test -x "$bin/illume-stabilize"
