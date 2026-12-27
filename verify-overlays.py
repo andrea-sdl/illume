@@ -16,6 +16,8 @@ def fixture(file, colors, fps):
 
 def check(binary, root):
     fixture(root / "base.mov", ["black"] * 3, 30)
+    metadata = json.loads(subprocess.check_output([binary, "probe", root / "base.mov"]))
+    assert metadata == {"width": 320, "height": 180, "seconds": 3, "audio": False}, metadata
     fixture(root / "source.mov", ["red", "lime", "blue"], 24)
     styles = {
         "moving": {"kind": "video", "x": 0, "y": 0, "width": 0.25, "height": 0.25},

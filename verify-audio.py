@@ -27,6 +27,8 @@ def amplitude(samples, frequency, center):
 
 def verify(binary, folder):
     fixture(folder/"main.mov", r"0.3*sin(2*PI*440*t)*between(t\,1\,2)")
+    metadata = json.loads(subprocess.check_output([binary, "probe", folder/"main.mov"]))
+    assert metadata == {"width": 320, "height": 180, "seconds": 5, "audio": True}, metadata
     fixture(folder/"inset.mov", "0.3*sin(2*PI*880*t)")
     (folder/"styles.json").write_text('{"pip":{"kind":"video","width":0.4}}')
     layer = {"style": "pip", "file": "inset.mov", "start": 0.25, "end": 4.75,

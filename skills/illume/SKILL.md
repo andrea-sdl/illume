@@ -25,12 +25,17 @@ tools instead of the commands. They need absolute paths inside the allowed folde
 
 ## Work in this order
 
-1. Write the recipe and a styles file next to the media.
+1. On the CLI, run `illume probe recording.mov` for each source movie. Check
+   duration, display dimensions and audio track presence before choosing cuts.
+   A track can contain silence. This command is CLI-only.
+   Write the recipe and a styles file next to the media.
 2. Run `illume check recipe.json`. Fix every error, and every warning unless the
    user wants it that way.
 3. Run `illume sheet recipe.json > sheet.jpg` and look at the image. It shows both
    sides of every cut, every clip, layer and zoom. Use
    `illume frame recipe.json 4.5 > frame.jpg` to look closer.
+   For an opening thumbnail, inspect `illume frame recipe.json 0 > first.jpg`.
+   After exporting, check the encoded opening separately using a one-clip recipe.
 4. If there is sound, run `illume loudness recipe.json`. Aim for about -14 LUFS
    online, with the peak below -1 dB. `volume` stops at 1, so tell the user if
    their recordings are too quiet to reach it. Say that you cannot hear the mix.

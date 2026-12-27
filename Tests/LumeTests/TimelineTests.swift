@@ -313,11 +313,14 @@ final class TimelineTests: XCTestCase {
         }
         let clean = try await warnings(#"{"style":"title","text":"A clear title","end":3},{"style":"low","text":"With a subtitle","end":3},{"style":"title","text":"Next one","start":3}"#)
         XCTAssertEqual(clean, [])
+        let fades = try await warnings(#"{"style":"title","text":"Opening","end":3,"fadeOut":0.5},{"style":"title","text":"Later","start":3,"fade":0.5}"#)
+        XCTAssertEqual(fades, [])
         let captions = try await warnings((0..<3).map { #"{"style":"low","text":"One small step","highlight":\#($0),"start":\#(Double($0) * 0.5),"end":\#(Double($0 + 1) * 0.5)}"# }.joined(separator: ","))
         XCTAssertEqual(captions, [], "Highlighted captions count as one line")
         for (layers, message) in [
             (#"{"style":"title","text":"First"},{"style":"title","text":"Second"}"#, "overlaps layer 0"),
             (#"{"style":"title","text":"Gone too soon","end":0.4}"#, "shows for 0.4 seconds"),
+            (#"{"style":"title","text":"Opening","fade":0.5}"#, "first frame"),
             (#"{"style":"tiny","text":"Small print"}"#, "too small"),
             (#"{"style":"title","text":"\#(String(repeating: "long ", count: 14))","end":6}"#, "shrinks to"),
             (#"{"style":"title","text":"Outside","keyframes":[{"time":0,"x":-0.2}]}"#, "leaves the frame")] {
