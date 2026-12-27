@@ -116,8 +116,9 @@ struct Timeline {
     let segments: [Segment]
 }
 
+/// `silent` leaves out the audio mix. The sound stays on the timeline, because it can set its length.
 func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
-             graphics: GraphicsAccess) async throws -> Timeline {
+             graphics: GraphicsAccess, silent: Bool = false) async throws -> Timeline {
     var spec = recipe
     let audioOnly = spec.mode == .audio
     let asset = AVMutableComposition()
@@ -132,6 +133,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     var sources = spec.followSpeakers == true ? sourceStates(spec.clips, root: root) : nil
     // Clips on an SDR timeline can differ, because each one is placed on the frame by itself.
     let flexible = spec.mode == .sdr
+    let library = MediaLibrary(root: root)
     for clip in spec.clips {
         try Task.checkCancellation()
         let clipStart = cursor
@@ -153,7 +155,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
         }
         let name = clip.file ?? ""
         let speed = clip.speed ?? 1
-        let source = try await openMedia(name, root: root)
+        let source = try await library.open(name)
         let duration = try await source.load(.duration)
         let bounds = try clip.bounds(duration.seconds)
         let start = CMTime(seconds:bounds.lowerBound,preferredTimescale:60000)
@@ -215,7 +217,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
             cursor = cursor + scaled(range.duration, by: speed) + CMTime(seconds: clip.hold ?? 0, preferredTimescale: 60000)
         }
         var sound = source
-        if let soundtrack = clip.soundtrack { sound = try await openMedia(soundtrack, root: root) }
+        if let soundtrack = clip.soundtrack { sound = try await library.open(soundtrack) }
         let selected = try await selectAudio(sound, preferStereo: spec.layout != nil || spec.audio != nil)
         if let track = selected {
             let available = try await track.load(.timeRange)
@@ -245,12 +247,12 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     var overlays = [MixInput]()
     if !audioOnly && spec.mode != .copy {
         try await spec.renderGraphics(root: root, duration: cursor.seconds, access: graphics)
-        (composition, overlays) = try await render(asset, spec, root, canvas, segments: segments, sources: sources)
+        (composition, overlays) = try await render(asset, spec, root, canvas, segments: segments, library: library, sources: sources)
     }
-    let added = try await addAudioTracks(spec.audioTracks ?? [], to: asset, root: root, duration: cursor.seconds)
+    let added = try await addAudioTracks(spec.audioTracks ?? [], to: asset, library: library, duration: cursor.seconds)
     overlays += added.inputs
     let mix = try makeAudioMix(asset, main: hasAudio ? audio : nil, voices: added.voices, settings: spec.audio,
-                               overlays: overlays, duration: cursor.seconds)
+                               overlays: overlays, duration: cursor.seconds, silent: silent)
     return Timeline(recipe: spec, asset: asset, composition: composition, mix: mix,
                     duration: cursor, canvas: canvas, preset: preset, firstTransfer: firstTransfer,
                     hasAudio: hasAudio || !overlays.isEmpty, segments: segments)

@@ -14,6 +14,8 @@ with tempfile.TemporaryDirectory() as temp:
     with wave.open(str(source), "wb") as file:
         file.setparams((2, 2, 48000, 0, "NONE", ""))
         file.writeframes(struct.pack("<hh", 12000, -4000) * 48000)
+    probe = subprocess.run([binary, "probe", source], capture_output=True, text=True)
+    assert probe.returncode == 1 and "No video track" in probe.stderr
     centered = root / "centered.wav"
     subprocess.run([binary, "voices", source, centered], check=True)
     with wave.open(str(centered), "rb") as file:
