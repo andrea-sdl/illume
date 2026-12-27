@@ -18,8 +18,8 @@ cd "$(dirname "$0")"
 bin=.build/release
 
 swift --version
+# This also builds the programs that the checks below run.
 swift test -c release
-swift build -c release
 "$bin/illume" --version
 test -x "$bin/illume-focus"
 test -x "$bin/illume-stabilize"
