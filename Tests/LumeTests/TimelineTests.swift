@@ -24,13 +24,13 @@ final class TimelineTests: XCTestCase {
     }
 
     /// `color` receives the frame and whether the pixel is in the right half.
-    private func movie(_ name: String, width: Int, height: Int, frames: Int, color: (Int, Bool) -> [UInt8]) async throws {
+    private func movie(_ name: String, width: Int, height: Int, frames: Int, hlg: Bool = false, color: (Int, Bool) -> [UInt8]) async throws {
         let writer = try AVAssetWriter(outputURL: root.appendingPathComponent(name), fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.proRes422, AVVideoWidthKey: width, AVVideoHeightKey: height,
-            AVVideoColorPropertiesKey: [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
-                                        AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
-                                        AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2]])
+            AVVideoColorPropertiesKey: [AVVideoColorPrimariesKey: hlg ? AVVideoColorPrimaries_ITU_R_2020 : AVVideoColorPrimaries_ITU_R_709_2,
+                                        AVVideoTransferFunctionKey: hlg ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_ITU_R_709_2,
+                                        AVVideoYCbCrMatrixKey: hlg ? AVVideoYCbCrMatrix_ITU_R_2020 : AVVideoYCbCrMatrix_ITU_R_709_2]])
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height])
@@ -308,15 +308,38 @@ final class TimelineTests: XCTestCase {
         let movies = try recipe(#""clips":[{"file":"flicker.mov","end":1.01,\#(zoom)},{"file":"flicker.mov","start":0.4}],\#(layers)"#, styles: styles)
         let still = try recipe(#""clips":[{"duration":1},{"file":"dot.png","duration":1.5}],\#(layers)"#, styles: styles)
         for (file, start, step) in [(movies, 0.0, 0.0333333), (movies, 0.21, 0.033), (movies, 0.3, 0.1), (still, 0.207, 0.041)] {
+            try await expectStreamMatchesSingleFrames(file, start: start, step: step)
+        }
+    }
+
+    /// Timelines and steps that one pass cannot draw correctly.
+    func testStreamDrawsWhatTheReaderRefuses() async throws {
+        let (red, green, blue) = (red, green, blue)
+        try await movie("plain.mov", width: 320, height: 180, frames: 30) { frame, right in right ? blue : (frame % 2 == 0 ? red : green) }
+        try await movie("hlg.mov", width: 320, height: 180, frames: 30, hlg: true) { frame, right in right ? blue : (frame % 2 == 0 ? red : green) }
+        let plain = #""clips":[{"file":"plain.mov"}]"#
+        let held = #""clips":[{"file":"plain.mov","end":0.5,"hold":0.5},{"file":"plain.mov"}]"#
+        let hdr = #""clips":[{"file":"hlg.mov"}]"#
+        for (body, start, step) in [(plain, 0.2, 0.00001), (held, 0.6, 0.033), (hdr, 0.2, 0.033)] {
+            let file = try recipe(body)
             let preview = try await Preview(file)
-            var stream = [(time: Double, picture: Data)]()
-            try await preview.frames(start: start, count: 14, step: step) { stream.append(($0, $1)) }
-            XCTAssertEqual(stream.count, 14)
-            for (index, frame) in stream.enumerated() {
-                try await preview.frames(start: start + Double(index) * step, count: 1, step: 1) { time, picture in
-                    XCTAssertEqual(frame.time, time)
-                    XCTAssertLessThan(try self.difference(frame.picture, picture), 0.2, "\(step) \(time)")
-                }
+            let times = (0..<14).map { CMTime(seconds: start + Double($0) * step, preferredTimescale: 60000) }
+            let sample = try await preview.frameGenerator(maximum: 1280).image(at: times[0]).image
+            let reader = try? await FrameReader(preview.timeline, at: times, like: sample)
+            XCTAssertNil(reader, body)
+            try await expectStreamMatchesSingleFrames(file, start: start, step: step)
+        }
+    }
+
+    private func expectStreamMatchesSingleFrames(_ file: URL, start: Double, step: Double) async throws {
+        let preview = try await Preview(file)
+        var stream = [(time: Double, picture: Data)]()
+        try await preview.frames(start: start, count: 14, step: step) { stream.append(($0, $1)) }
+        XCTAssertEqual(stream.count, 14)
+        for (index, frame) in stream.enumerated() {
+            try await preview.frames(start: start + Double(index) * step, count: 1, step: 1) { time, picture in
+                XCTAssertEqual(frame.time, time)
+                XCTAssertLessThan(try self.difference(frame.picture, picture), 0.2, "\(step) \(time)")
             }
         }
     }
@@ -330,27 +353,55 @@ final class TimelineTests: XCTestCase {
             let sample = try await preview.frameGenerator(maximum: 1280).image(at: times[0]).image
             let reader = try await FrameReader(preview.timeline, at: times, like: sample)
             defer { reader.cancel() }
-            for time in times { XCTAssertNotNil(reader.image(at: time), "\(step) \(time.seconds)") }
+            for time in times.dropFirst() { XCTAssertNotNil(reader.image(at: time), "\(step) \(time.seconds)") }
         }
     }
 
-    /// A reader repeats the last good picture where an image generator reports the damage.
-    func testStreamReportsDamagedFrames() async throws {
+    /// AVFoundation may behave differently on another version of macOS.
+    func testReaderGivesUpAtTheFirstSurprise() async throws {
+        let (red, blue) = (red, blue)
+        try await movie("halves.mov", width: 320, height: 180, frames: 60) { _, right in right ? blue : red }
+        let preview = try await Preview(try recipe(#""clips":[{"file":"halves.mov"}]"#))
+        let times = (0..<14).map { CMTime(seconds: 0.1 + Double($0) * 0.033, preferredTimescale: 60000) }
+        let sample = try await preview.frameGenerator(maximum: 1280).image(at: times[0]).image
+
+        let late = try await FrameReader(preview.timeline, at: times, like: sample)
+        XCTAssertNil(late.image(at: times[2]), "A picture for another time")
+        XCTAssertNil(late.image(at: times[2]), "Nothing after a failure")
+
+        let stopped = try await FrameReader(preview.timeline, at: times, like: sample)
+        XCTAssertNotNil(stopped.image(at: times[1]))
+        stopped.cancel()
+        XCTAssertNil(stopped.image(at: times[2]), "The reader stopped early")
+
+        let slow = try? await FrameReader(preview.timeline, at: times, like: sample, patience: 0)
+        XCTAssertNil(slow, "The reader does not answer")
+
+        let other = try XCTUnwrap(sample.cropping(to: CGRect(x: 0, y: 0, width: 640, height: 720)))
+        let different = try? await FrameReader(preview.timeline, at: times, like: other)
+        XCTAssertNil(different, "The first pictures differ")
+    }
+
+    /// A reader that draws a timeline repeats an earlier picture where an image generator reports the damage.
+    func testStreamStopsBeforeDamagedFrames() async throws {
         let (red, blue) = (red, blue)
         try await movie("damaged.mov", width: 320, height: 180, frames: 60) { frame, _ in frame % 2 == 0 ? red : blue }
-        let track = try await AVURLAsset(url: root.appendingPathComponent("damaged.mov")).loadTracks(withMediaType: .video)[0]
-        let cursor = try XCTUnwrap(track.makeSampleCursor(presentationTimeStamp: CMTime(value: 30, timescale: 30)))
-        let place = cursor.currentSampleStorageRange
-        let file = try FileHandle(forUpdating: root.appendingPathComponent("damaged.mov"))
+        let movie = root.appendingPathComponent("damaged.mov")
+        let track = try await AVURLAsset(url: movie).loadTracks(withMediaType: .video)[0]
+        let place = try XCTUnwrap(track.makeSampleCursor(presentationTimeStamp: CMTime(value: 30, timescale: 30))).currentSampleStorageRange
+        let file = try FileHandle(forUpdating: movie)
         try file.seek(toOffset: UInt64(place.offset))
         try file.write(contentsOf: Data(repeating: 0, count: Int(place.length)))
         try file.close()
         let preview = try await Preview(try recipe(#""clips":[{"file":"damaged.mov"}]"#))
-        var last = 0.0
-        do {
-            try await preview.frames(start: 0.51, count: 30, step: 0.0333333) { time, _ in last = time }
-            XCTFail("The damaged frame must stop the stream")
-        } catch { XCTAssertEqual(last, 1, accuracy: 0.04) }
+        for step in [0.011, 0.0333333, 0.0707] {
+            var last = 0.0
+            do {
+                try await preview.frames(start: 1.01 - 6 * step, count: 9, step: step) { time, _ in last = time }
+                XCTFail("The damaged frame must stop the stream")
+            } catch { XCTAssertGreaterThan(last, 0.99 - step, "\(step)") }
+            XCTAssertLessThan(last, 1, "\(step)")
+        }
     }
 
     func testStreamStopsWhenCancelledOrRefused() async throws {

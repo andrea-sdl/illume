@@ -3,13 +3,18 @@ import VideoToolbox
 
 /// Draws a list of moments in one pass through the media. An image generator goes back
 /// to the previous keyframe for every picture, which can be hundreds of frames away.
-struct FrameReader {
+/// The reader gives up at the first surprise, so the caller must be able to draw the rest.
+final class FrameReader {
     private let reader: AVAssetReader
     private let output: AVAssetReaderVideoCompositionOutput
-    private let repeats: Repeats
+    private let checks: [DecodeCheck]
+    private let patience: Double
+    private let queue = DispatchQueue(label: "illume.frames")
+    private var working = true
 
-    /// `times` must increase. The pictures get the size and depth of `sample`, which an image generator made.
-    init(_ timeline: Timeline, at times: [CMTime], like sample: CGImage) async throws {
+    /// `times` must increase. `sample` is the first picture, made by an image generator.
+    /// `patience` is how many seconds one picture may take.
+    init(_ timeline: Timeline, at times: [CMTime], like sample: CGImage, patience: Double = 10) async throws {
         guard timeline.recipe.mode == .sdr, let first = times.first, let last = times.last,
               let asset = timeline.asset.mutableCopy() as? AVMutableComposition,
               let composition = timeline.composition?.mutableCopy() as? AVMutableVideoComposition,
@@ -21,6 +26,10 @@ struct FrameReader {
         for format in asset.tracks(withMediaType: .video).flatMap(\.formatDescriptions) {
             let transfer = CMFormatDescriptionGetExtension(format as! CMFormatDescription, extensionKey: kCMFormatDescriptionExtension_TransferFunction)
             try require(!isHDR(transfer as? String), "Cannot read HDR frames in order")
+        }
+        // A reader that starts inside a held frame never returns.
+        for segment in asset.tracks(withMediaType: .video).flatMap({ $0.segments ?? [] }) where !segment.isEmpty {
+            try require(segment.timeMapping.source.duration.seconds > 0.1, "Cannot read held frames in order")
         }
         // The timeline's frame rate would move each time to a frame boundary. Instead, a hidden
         // track changes picture at exactly these times, and AVFoundation draws at each change.
@@ -35,14 +44,9 @@ struct FrameReader {
             try clock.insertTimeRange(picture, of: source, at: time)
             clock.scaleTimeRange(CMTimeRange(start: time, duration: picture.duration), toDuration: next - time)
         }
-        let repeats = Repeats([track.trackID] + instruction.overlays, in: asset)
-        self.repeats = repeats
         composition.sourceTrackIDForFrameTiming = clock.trackID
         composition.instructions = [FrameInstruction(track: track, duration: timeline.duration,
-                                                     overlays: instruction.overlays + [clock.trackID]) { source, output, request in
-            repeats.check(request)
-            try instruction.draw(source, output, request)
-        }]
+                                                     overlays: instruction.overlays + [clock.trackID], draw: instruction.draw)]
         reader = try AVAssetReader(asset: asset)
         // Scaling here gives the same pixels as an image generator and keeps large frames out of memory.
         output = AVAssetReaderVideoCompositionOutput(videoTracks: asset.tracks(withMediaType: .video), videoSettings: [
@@ -52,56 +56,74 @@ struct FrameReader {
         output.alwaysCopiesSampleData = false
         try require(reader.canAdd(output), "Cannot read frames in order")
         reader.add(output)
-        reader.timeRange = CMTimeRange(start: first, end: end)
+        self.patience = patience
+        let range = CMTimeRange(start: first, end: end)
+        reader.timeRange = range
+        checks = try timeline.asset.tracks(withMediaType: .video).map { try DecodeCheck($0, of: timeline.asset, in: range) }
         guard reader.startReading() else { throw reader.error ?? Failure("Cannot read frames in order") }
-    }
-
-    /// The next picture, or nothing if this time needs an image generator.
-    func image(at time: CMTime) -> CGImage? {
-        guard let sample = output.copyNextSampleBuffer(), sample.presentationTimeStamp == time,
-              !repeats.found(at: time), let buffer = sample.imageBuffer else { return nil }
-        var image: CGImage?
-        VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image)
-        return image
-    }
-
-    func cancel() { reader.cancelReading() }
-}
-
-/// A reader skips damaged frames and repeats the last good one, while an image generator reports
-/// the damage. This finds times that show a picture for longer than a frame of its movie lasts.
-private final class Repeats: @unchecked Sendable {
-    private let tracks: [(track: AVCompositionTrack, frame: Double)]
-    // Keeping the last picture stops a new one from reusing its buffer, which would look like a repeat.
-    private var shown = [CMPersistentTrackID: (picture: CVPixelBuffer, since: CMTime)]()
-    private var times = Set<CMTime>()
-    private let lock = NSLock()
-
-    init(_ ids: [CMPersistentTrackID], in asset: AVComposition) {
-        tracks = ids.compactMap { asset.track(withTrackID: $0) }.map { ($0, $0.minFrameDuration.seconds) }
-    }
-
-    func check(_ request: AVAsynchronousVideoCompositionRequest) {
-        lock.lock()
-        defer { lock.unlock() }
-        let time = request.compositionTime
-        for (track, frame) in tracks {
-            guard let picture = request.sourceFrame(byTrackID: track.trackID) else { continue }
-            guard let last = shown[track.trackID], last.picture === picture else {
-                shown[track.trackID] = (picture, time)
-                continue
-            }
-            // Slow motion and held frames last longer on the timeline than in the movie.
-            guard let mapping = track.segment(forTrackTime: time)?.timeMapping else { continue }
-            let length = frame * mapping.target.duration.seconds / mapping.source.duration.seconds
-            // Times are rounded to 1/60000 of a second.
-            if (time - last.since).seconds > length - 1.0 / 120_000 { times.insert(time) }
+        guard let picture = image(at: first), try jpeg(picture) == jpeg(sample) else {
+            cancel()
+            throw Failure("Frames read in order look different")
         }
     }
 
-    func found(at time: CMTime) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return times.contains(time)
+    /// The next picture. After the first failure there are no more.
+    func image(at time: CMTime) -> CGImage? {
+        guard working else { return nil }
+        // AVFoundation can wait forever, and cancelling does not wake it. Leave it behind then.
+        let answer = Answer(), done = DispatchSemaphore(value: 0)
+        queue.async { [output, checks] in
+            answer.picture = Self.picture(at: time, output, checks)
+            done.signal()
+        }
+        working = done.wait(timeout: .now() + patience) == .success && answer.picture != nil
+        guard working, let buffer = answer.picture else { return nil }
+        var image: CGImage?
+        VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image)
+        working = image != nil
+        return image
+    }
+
+    private static func picture(at time: CMTime, _ output: AVAssetReaderOutput, _ checks: [DecodeCheck]) -> CVPixelBuffer? {
+        autoreleasepool {
+            guard checks.allSatisfy({ $0.reaches(time) }), let sample = output.copyNextSampleBuffer(),
+                  sample.presentationTimeStamp == time else { return nil }
+            return sample.imageBuffer
+        }
+    }
+
+    func cancel() {
+        reader.cancelReading()
+        checks.forEach { $0.reader.cancelReading() }
+    }
+}
+
+private final class Answer: @unchecked Sendable { var picture: CVPixelBuffer? }
+
+/// Where a frame is damaged, a reader that draws a timeline silently repeats an earlier one.
+/// A reader that only decodes stops with an error.
+private final class DecodeCheck {
+    let reader: AVAssetReader
+    private let output: AVAssetReaderTrackOutput
+    private var latest = CMTime.negativeInfinity
+
+    init(_ track: AVCompositionTrack, of asset: AVComposition, in range: CMTimeRange) throws {
+        reader = try AVAssetReader(asset: asset)
+        output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
+        output.alwaysCopiesSampleData = false
+        try require(reader.canAdd(output), "Cannot check frames")
+        reader.add(output)
+        reader.timeRange = range
+        try require(reader.startReading(), "Cannot check frames")
+    }
+
+    /// Whether every frame up to this time can be decoded.
+    func reaches(_ time: CMTime) -> Bool {
+        while latest <= time {
+            guard let sample = output.copyNextSampleBuffer() else { return reader.status == .completed }
+            if sample.numSamples > 0 { latest = sample.presentationTimeStamp }
+        }
+        return true
     }
 }

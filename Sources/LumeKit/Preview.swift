@@ -104,12 +104,9 @@ public struct Preview {
                     start + Double(count - 1) * step < duration, "Invalid preview range")
         let times = (0..<count).map { CMTime(seconds: start + Double($0) * step, preferredTimescale: 60000) }
         func write(_ image: CGImage, at time: CMTime) throws {
-            let bitmap = NSBitmapImageRep(cgImage: image)
-            guard let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.88])
-            else { throw Failure("Could not encode preview frame") }
-            try emit(time.seconds, data)
+            try emit(time.seconds, jpeg(image))
         }
-        let generator = frameGenerator(maximum: 1280)
+        var generator = frameGenerator(maximum: 1280)
         func sample(_ time: CMTime) async throws -> CGImage {
             try Task.checkCancellation()
             let (image, actual) = try await generator.image(at: time)
@@ -118,11 +115,13 @@ public struct Preview {
         }
         let first = try await sample(times[0])
         var reader: FrameReader?
-        // Frames further apart than this can be as fast to find one by one.
-        if count > 1 && step <= 0.5 { reader = try? await FrameReader(timeline, at: times, like: first) }
+        // A few frames, or frames further apart, can be as fast to find one by one.
+        if count > 3 && step <= 0.25 {
+            // Let go of the decoded frames of the first generator before the reader needs its own.
+            generator = frameGenerator(maximum: 1280)
+            reader = try? await FrameReader(timeline, at: times, like: first)
+        }
         defer { reader?.cancel() }
-        // The first picture is out already, but the reader needs it to notice damaged frames after it.
-        _ = reader?.image(at: times[0])
         for time in times.dropFirst() {
             try Task.checkCancellation()
             let written = try autoreleasepool {
@@ -133,4 +132,11 @@ public struct Preview {
             if !written { _ = try await sample(time) }
         }
     }
+}
+
+func jpeg(_ image: CGImage) throws -> Data {
+    let bitmap = NSBitmapImageRep(cgImage: image)
+    guard let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.88])
+    else { throw Failure("Could not encode preview frame") }
+    return data
 }
