@@ -76,6 +76,24 @@ final class FeedbackTests: XCTestCase {
         XCTAssertEqual(session.notes.first?.reply, "Done")
     }
 
+    @MainActor func testWaitingAgentRedrawsTheWindowOnlyOnce() throws {
+        let session = Session()
+        var changes = 0
+        let observation = session.objectWillChange.sink { changes += 1 }
+        defer { observation.cancel() }
+        XCTAssertNil(try session.pendingNote())
+        XCTAssertEqual(session.agentStatus, "Agent listening")
+        XCTAssertGreaterThan(changes, 0)
+        changes = 0
+        for _ in 1...5 { XCTAssertNil(try session.pendingNote()) }
+        XCTAssertEqual(changes, 0)
+        XCTAssertEqual(session.agentStatus, "Agent listening")
+        session.workingToken = UUID()
+        XCTAssertEqual(session.agentStatus, "Agent reviewing")
+        XCTAssertNil(try session.pendingNote())
+        XCTAssertEqual(session.agentStatus, "Agent listening")
+    }
+
     func testFreehandResizesWithPictureAndIgnoresLetterbox() throws {
         let video = CGRect(x: 0, y: 50, width: 800, height: 450)
         var stroke = NoteStroke()

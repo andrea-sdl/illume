@@ -384,8 +384,9 @@ final class Session: ObservableObject {
             }
             return note
         }
-        workingToken = nil
-        agentWaiting = true
+        // A waiting agent asks several times a second, and each published value redraws the window.
+        if workingToken != nil { workingToken = nil }
+        if !agentWaiting { agentWaiting = true }
         expiry?.cancel()
         expiry = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
