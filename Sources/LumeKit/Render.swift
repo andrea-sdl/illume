@@ -228,7 +228,8 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
     let bounds = CGRect(origin: .zero, size: canvas)
     let video = AVMutableVideoComposition()
     // Keep AVFoundation from converting standard color before Illume places it in HDR.
-    let signal = spec.mode == .sdr2020 || spec.convertSDR == true || overlays.contains { $0.video?.graded == true }
+    let graded = overlays.contains { $0.video?.graded == true }
+    let signal = spec.mode == .sdr2020 || spec.convertSDR == true || graded
     if overlays.contains(where: { $0.video?.transparent == true }) {
         video.customVideoCompositorClass = signal ? TransparentSignalCompositor.self : TransparentCompositor.self
     } else {
@@ -236,7 +237,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
     }
     // Clips marked convertSDR already go through Core Image. Match their graphics.
     let managed = sdr || spec.mode == .sdr2020 || spec.convertSDR == true
-    let white = managed ? nil : Cube(whiteFor: spec.mode)
+    let white = managed || !graded ? nil : Cube(whiteFor: spec.mode)
     @Sendable func place(_ picture: CIImage, _ segment: Segment, at time: Double) -> CIImage {
         let size = picture.extent.size
         let center = shots?.center(at: time) ?? focus.center(at: time)
