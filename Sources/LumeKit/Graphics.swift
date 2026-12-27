@@ -168,10 +168,10 @@ func reuse(_ movie: URL) -> Bool {
     return true
 }
 
-func removeOldMovies(in cache: URL) {
+func removeOldMovies(in cache: URL, types: Set<String> = ["mov", "caf"]) {
     let manager = FileManager.default
     let files = (try? manager.contentsOfDirectory(at: cache, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-    for file in files where ["mov", "caf"].contains(file.pathExtension) {
+    for file in files where types.contains(file.pathExtension) {
         let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         if let date, date.timeIntervalSinceNow < -30 * 24 * 3600 { try? manager.removeItem(at: file) }
     }

@@ -183,7 +183,7 @@ func naturalFrameDuration(of asset: AVComposition) -> CMTime {
 }
 
 func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas: CGSize, segments: [Segment],
-            library: MediaLibrary) async throws -> (AVVideoComposition, [MixInput]) {
+            library: MediaLibrary, sources: [String]?) async throws -> (AVVideoComposition, [MixInput]) {
     guard let gpu = MTLCreateSystemDefaultDevice() else { throw Failure("Metal unavailable") }
     let sdr = spec.mode == .sdr
     guard let space = colorSpace(for: spec.mode),
@@ -193,7 +193,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
         .cropped(to: CGRect(origin: .zero, size: canvas))
     let centers: [Double] = try spec.focus.map { try load(root.appendingPathComponent($0)) } ?? [0.5]
     let focus = try FocusPath(centers)
-    let shots = try await spec.followSpeakers == true ? speakerPath(asset) : spec.shots
+    let shots = try await spec.followSpeakers == true ? speakerPath(asset, clips: spec.clips, root: root, sources: sources) : spec.shots
     if let last = shots?.last {
         try require(last.time < asset.duration.seconds, "Shot outside timeline")
     }

@@ -458,4 +458,114 @@ final class TimelineTests: XCTestCase {
             XCTAssertEqual(naturalFrameDuration(of: composition), expected.frameDuration, name)
         }
     }
+
+    /// Counts how often the shots are worked out instead of read from the cache.
+    private func speakerRuns(_ body: String, styles: String = "{}", cache: URL, during work: () throws -> Void = {}) async throws -> Int {
+        let recipe = try loadRecipe(recipe(body, styles: styles))
+        let sources = sourceStates(recipe.clips, root: root)
+        let asset = try await prepare(recipe, root: root, scope: nil, graphics: .denied).asset
+        let found = [Shot(time: 0, center: 0.3, pan: false), Shot(time: 0.6, center: 1.0 / 3, pan: true), Shot(time: 1.2, center: 0.7, pan: false)]
+        var runs = 0
+        let shots = try await speakerPath(asset, clips: recipe.clips, root: root, sources: sources, cache: cache) { _ in
+            runs += 1
+            try work()
+            return found
+        }
+        XCTAssertEqual(shots.map(\.time), found.map(\.time))
+        XCTAssertEqual(shots.map(\.center), found.map(\.center))
+        XCTAssertEqual(shots.map(\.pan), found.map(\.pan))
+        return runs
+    }
+
+    private func speakerCache() throws -> URL {
+        let cache = root.appendingPathComponent("cache")
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        return cache
+    }
+
+    func testSpeakersAreFoundAgainOnlyWhenThePictureChanges() async throws {
+        let manager = FileManager.default
+        let (red, green) = (red, green)
+        try await movie("a.mov", width: 320, height: 180, frames: 60) { _, _ in red }
+        try await movie("b.mov", width: 320, height: 180, frames: 60) { _, _ in green }
+        try tone("music.wav", seconds: 2, amplitude: 0.1)
+        let file = root.appendingPathComponent("a.mov"), date = Date(timeIntervalSince1970: 1_700_000_000)
+        try manager.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+        let cache = try speakerCache(), unused = cache.appendingPathComponent("unused.json")
+        try Data("[]".utf8).write(to: unused)
+        try manager.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -31 * 24 * 3600)], ofItemAtPath: unused.path)
+        func expectRuns(_ wanted: Int, _ body: String, styles: String = "{}", _ message: String, line: UInt = #line) async throws {
+            let runs = try await speakerRuns(body, styles: styles, cache: cache)
+            XCTAssertEqual(runs, wanted, message, line: line)
+        }
+        // The plain clip uses a movie that Illume touches on every run.
+        let clip = #""clips":[{"file":"a.mov","end":1.5},{"duration":0.5}]"#
+        try await expectRuns(1, clip, "first run")
+        XCTAssertFalse(manager.fileExists(atPath: unused.path), "Kept shots nobody used for a month")
+        try await expectRuns(0, clip, "same recipe")
+        try await expectRuns(0, clip + #","layers":[{"text":"Hi","style":"title"}]"#,
+                             styles: #"{"title":{"kind":"text","x":0,"y":0,"width":1,"height":0.2}}"#, "caption")
+        try await expectRuns(0, clip + #","audioTracks":[{"file":"music.wav"}]"#, "music")
+        for change in [#"{"file":"a.mov","end":1.4},{"duration":0.6}"#, #"{"file":"a.mov","start":0.1,"end":1.6},{"duration":0.5}"#,
+                       #"{"file":"a.mov","end":1.5,"speed":1.5},{"duration":1}"#, #"{"file":"a.mov","end":1,"hold":0.5},{"duration":0.5}"#,
+                       #"{"duration":0.5},{"file":"a.mov","end":1.5}"#, #"{"file":"b.mov","end":1.5},{"duration":0.5}"#] {
+            try await expectRuns(1, #""clips":[\#(change)]"#, change)
+        }
+
+        // Another file with the same name, size and modification date.
+        let other = root.appendingPathComponent("other.mov")
+        try manager.copyItem(at: file, to: other)
+        try manager.setAttributes([.modificationDate: date], ofItemAtPath: other.path)
+        try manager.removeItem(at: file)
+        try manager.moveItem(at: other, to: file)
+        try await expectRuns(1, clip, "replaced movie")
+        try await expectRuns(0, clip, "same replaced movie")
+    }
+
+    func testDamagedSpeakerCacheIsIgnored() async throws {
+        let manager = FileManager.default
+        let red = red
+        try await movie("a.mov", width: 320, height: 180, frames: 60) { _, _ in red }
+        let cache = try speakerCache(), clip = #""clips":[{"file":"a.mov"}]"#
+        var runs = try await speakerRuns(clip, cache: cache)
+        XCTAssertEqual(runs, 1)
+        let name = try XCTUnwrap(manager.contentsOfDirectory(atPath: cache.path).first)
+        let saved = cache.appendingPathComponent(name), whole = try Data(contentsOf: saved)
+        func shots(_ times: Double..., center: Double = 0.5) -> Data {
+            Data("[\(times.map { "{\"time\":\($0),\"center\":\(center)}" }.joined(separator: ","))]".utf8)
+        }
+        for damage in [Data(), whole.prefix(whole.count / 2), Data("[]".utf8), shots(0, 0.6, 1.2, center: 7), shots(0, 0.6),
+                       shots(0, 1.2), shots(0.6, 1.2), shots(0, 1.2, 0.6, 1.4), shots(0, 0.6, 1.2, 2, 2.4),
+                       Data(#"{"version":2,"shots":[{"time":0,"center":0.5}]}"#.utf8)] {
+            try damage.write(to: saved)
+            runs = try await speakerRuns(clip, cache: cache)
+            XCTAssertEqual(runs, 1, String(decoding: damage, as: UTF8.self))
+            runs = try await speakerRuns(clip, cache: cache)
+            XCTAssertEqual(runs, 0, "Did not replace the damaged file")
+        }
+
+        try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: saved.path)
+        try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: cache.path)
+        defer { try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cache.path) }
+        runs = try await speakerRuns(clip, cache: cache)
+        XCTAssertEqual(runs, 1, "Unreadable file in a read-only folder")
+        runs = try await speakerRuns(clip, cache: root.appendingPathComponent("a.mov"))
+        XCTAssertEqual(runs, 1, "Cache folder is a file")
+    }
+
+    func testUnfinishedSpeakerAnalysisIsNotKept() async throws {
+        let red = red
+        try await movie("a.mov", width: 320, height: 180, frames: 30) { _, _ in red }
+        let cache = try speakerCache(), clip = #""clips":[{"file":"a.mov"}]"#
+        for error in [CancellationError(), Failure("No speaker found")] as [Error] {
+            do {
+                _ = try await speakerRuns(clip, cache: cache) { throw error }
+                XCTFail("Expected \(error)")
+            } catch {}
+        }
+        // The movie is saved again while Illume is still looking at the old one.
+        let file = root.appendingPathComponent("a.mov")
+        _ = try await speakerRuns(clip, cache: cache) { try Data(contentsOf: file).write(to: file) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), [])
+    }
 }
