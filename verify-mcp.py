@@ -36,6 +36,48 @@ def tool(name, fail=False, **arguments):
     return result["content"][0]["text"]
 
 
+def queued_calls():
+    """A running export must not keep the server from reading pings and cancellations."""
+    with tempfile.TemporaryDirectory(dir=allowed) as folder:
+        root = Path(folder)
+        recipe = root / "long.json"
+        recipe.write_text(json.dumps({"mode": "sdr", "layout": "landscape", "clips": [{"duration": 60}]}))
+        movie = root / "notes.mov"
+        movie.touch()
+
+        def call(request, name, **arguments):
+            send({"method": "tools/call", "id": request, "params": {"name": name, "arguments": arguments}})
+
+        def cancel(request):
+            send({"method": "notifications/cancelled", "params": {"requestId": request}})
+
+        before = set(root.iterdir())
+        call(1, "render", recipe=str(recipe), output=str(root / "running.mov"))
+        deadline = time.monotonic() + 30
+        while set(root.iterdir()) == before:
+            assert time.monotonic() < deadline, "The export did not start"
+            time.sleep(0.01)
+        call(2, "render", recipe=str(recipe), output=str(root / "waiting.mov"))
+        call(3, "notes", movie=str(movie))
+        # A number and a string are different IDs.
+        call("3", "notes", movie=str(movie))
+        # Player calls keep their place too. These fail on their arguments, before they reach a player.
+        call("seek", "seek", seconds=-1)
+        call("status", "status", extra=True)
+        call("guide", "guide")
+        send({"method": "ping", "id": "ping"})
+        cancel(2)
+        cancel("3")
+        cancel(1)
+        call(4, "notes", movie=str(movie))
+        replies = [json.loads(server.stdout.readline()) for _ in range(6)]
+        # Cancelled calls never reply, and the calls behind them keep their order.
+        assert [r["id"] for r in replies] == ["ping", 3, "seek", "status", "guide", 4], [r["id"] for r in replies]
+        assert [r["id"] for r in replies if r["result"].get("isError")] == ["seek", "status"], replies
+        assert set(root.iterdir()) == before, "A cancelled export left a file"
+    print("Calls behind a running export passed")
+
+
 def integration(movie):
     with tempfile.TemporaryDirectory(dir=allowed) as folder:
         root = Path(folder)
@@ -178,6 +220,7 @@ try:
         assert "--allow-projects" in tool("frame", fail=True, recipe=str(recipe), seconds=0)
         assert "--allow-projects" in tool("render", fail=True, recipe=str(recipe), output=str(allowed / "output.mov"))
     print("MCP protocol and validation passed")
+    queued_calls()
     if len(sys.argv) > 2:
         integration(Path(sys.argv[2]).resolve())
 finally:

@@ -99,6 +99,9 @@ func textProblems(_ recipe: Recipe, styles: [String: Look], canvas: CGSize, dura
         func warn(_ message: String) {
             problems.append(.init(layer: index, seconds: start, message: message))
         }
+        if start == 0, (layer.fade ?? 0) > 0 {
+            warn("The fade hides this text on the first frame. For a thumbnail, use fadeOut alone")
+        }
         let requested = (look.size ?? 0.06) * canvas.height
         if text.contains(where: \.isNewline) {
             warn("Text has a line break. Use one layer per line")

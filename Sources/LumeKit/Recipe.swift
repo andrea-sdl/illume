@@ -256,7 +256,7 @@ struct Cube {
     }
 }
 
-struct Shot: Decodable {
+struct Shot: Codable {
     let time, center: Double
     let pan: Bool?
 

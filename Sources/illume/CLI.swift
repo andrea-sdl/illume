@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import LumeKit
 
 @main struct CLI {
@@ -40,7 +41,7 @@ import LumeKit
                       let count = Int(stream ? args[4] : "1"), let step = Double(stream ? args[5] : "1")
                 else { throw Failure("Use frame recipe.json seconds or stream recipe.json seconds count step") }
                 let preview = try await Preview(URL(fileURLWithPath: args[2]), edit: args.count > length ? args.last : nil,
-                                                graphics: graphics, showing: (start, start + Double(count - 1) * step))
+                                                graphics: graphics, showing: (start, start + Double(count - 1) * step), silent: true)
                 try await preview.frames(start: start, count: count, step: step) { time, data in
                     if stream {
                         let row: [String: Any] = ["seconds": time, "jpeg": data.base64EncodedString()]
@@ -52,6 +53,24 @@ import LumeKit
                     }
                 }
                 return
+            case "probe":
+                guard args.count == 3 else { throw Failure("Use probe movie") }
+                let asset = AVURLAsset(url: URL(fileURLWithPath: args[2]))
+                guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+                    throw Failure("No video track")
+                }
+                let (size, transform) = try await track.load(.naturalSize, .preferredTransform)
+                let bounds = CGRect(origin: .zero, size: size).applying(transform)
+                let seconds = try await asset.load(.duration).seconds
+                guard seconds.isFinite else { throw Failure("Unknown movie duration") }
+                let audio = try await asset.loadTracks(withMediaType: .audio)
+                let metadata: [String: Any] = [
+                    "seconds": seconds, "audio": !audio.isEmpty,
+                    "width": bounds.width, "height": bounds.height
+                ]
+                let data = try JSONSerialization.data(withJSONObject: metadata, options: .sortedKeys)
+                print(String(decoding: data, as: UTF8.self))
+                return
             case "guide":
                 print(try Guide.page(args.dropFirst(2).joined(separator: " ")))
                 return
@@ -59,7 +78,7 @@ import LumeKit
                 guard args.count == 3 else { throw Failure("Use \(args[1]) with one file") }
                 let file = URL(fileURLWithPath: args[2])
                 if args[1] == "sheet" {
-                    try FileHandle.standardOutput.write(contentsOf: await Preview(file, graphics: graphics).sheet())
+                    try FileHandle.standardOutput.write(contentsOf: await Preview(file, graphics: graphics, silent: true).sheet())
                 } else if args[1] == "loudness" {
                     print(try await measureLoudness(file, graphics: graphics).json)
                 } else {
@@ -77,6 +96,7 @@ import LumeKit
                 \(command) preview recipe.json [seconds [editJSON]]  (watch saved edits)
                 \(command) frame recipe.json seconds [editJSON]  (JPEG to stdout)
                 \(command) stream recipe.json seconds count step [editJSON]  (JSON lines with JPEG frames)
+                \(command) probe movie  (seconds, display dimensions and audio track presence as JSON)
                 \(command) sheet recipe.json  (JPEG to stdout with every cut, clip, layer and zoom)
                 \(command) check recipe.json  (find mistakes and unreadable text, as JSON)
                 \(command) loudness movie-or-recipe  (LUFS and true peak, as JSON)

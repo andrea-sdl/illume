@@ -19,7 +19,7 @@ private struct Overlay {
         return nil
     }
 
-    init(_ l: Layer, _ s: Look, _ canvas: CGSize, _ root: URL,
+    init(_ l: Layer, _ s: Look, _ canvas: CGSize, _ root: URL, _ library: MediaLibrary,
          asset: AVMutableComposition, duration: Double, mode: Mode) async throws {
         let length = (l.end ?? duration) - (l.start ?? 0)
         animation = try l.keyframes.map { try Animation($0, duration: length) }
@@ -55,7 +55,7 @@ private struct Overlay {
             guard let path = l.file else { throw Failure("Image missing") }
             content = .picture(try loadPicture(path, root: root), box, opacity)
         case .video:
-            let video = try await VideoLayer(l, in: asset, root: root, duration: duration, mode: mode)
+            let video = try await VideoLayer(l, in: asset, library: library, duration: duration, mode: mode)
             content = .video(video, box, opacity)
         }
     }
@@ -172,7 +172,18 @@ extension Look {
         return CGRect(x: x * canvas.width, y: y * canvas.height, width: width * canvas.width, height: height * canvas.height)
     }
 }
-func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas: CGSize, segments: [Segment]) async throws -> (AVVideoComposition, [MixInput]) {
+
+/// The same value as `AVVideoComposition(propertiesOf:)`: one frame at the highest rate of any
+/// video track, or 30 fps when no rate is known. That initializer also builds an instruction for
+/// every cut, which Illume replaces, in time that grows with the square of the number of cuts.
+func naturalFrameDuration(of asset: AVComposition) -> CMTime {
+    let rate = asset.tracks(withMediaType: .video).map(\.nominalFrameRate).max() ?? 0
+    guard rate > 0 else { return CMTime(value: 1, timescale: 30) }
+    return CMTime(value: Int64(90000 / Double(rate)), timescale: 90000)
+}
+
+func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas: CGSize, segments: [Segment],
+            library: MediaLibrary, sources: [String]?) async throws -> (AVVideoComposition, [MixInput]) {
     guard let gpu = MTLCreateSystemDefaultDevice() else { throw Failure("Metal unavailable") }
     let sdr = spec.mode == .sdr
     guard let space = colorSpace(for: spec.mode),
@@ -182,7 +193,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
         .cropped(to: CGRect(origin: .zero, size: canvas))
     let centers: [Double] = try spec.focus.map { try load(root.appendingPathComponent($0)) } ?? [0.5]
     let focus = try FocusPath(centers)
-    let shots = try await spec.followSpeakers == true ? speakerPath(asset) : spec.shots
+    let shots = try await spec.followSpeakers == true ? speakerPath(asset, clips: spec.clips, root: root, sources: sources) : spec.shots
     if let last = shots?.last {
         try require(last.time < asset.duration.seconds, "Shot outside timeline")
     }
@@ -202,7 +213,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
         let look = try layer.look(in: styles)
         let a = layer.start ?? 0, b = layer.end ?? duration
         try require(a >= 0 && a < b && b <= duration+0.0001 && (layer.fade ?? 0) >= 0 && (layer.fadeOut ?? 0) >= 0, "Invalid overlay times")
-        let overlay = try await Overlay(layer, look, canvas, root, asset: asset, duration: duration, mode: spec.mode)
+        let overlay = try await Overlay(layer, look, canvas, root, library, asset: asset, duration: duration, mode: spec.mode)
         if case .video(let source, _, _) = overlay.content {
             trackIDs.append(source.id)
             if let input = source.audio { audio.append(input) }
@@ -212,7 +223,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
     let overlays = prepared
     let cube = try (spec.lut ?? spec.pqLUT).map { try Cube(String(contentsOf:root.appendingPathComponent($0),encoding:.utf8)) }
     let bounds = CGRect(origin: .zero, size: canvas)
-    let video = AVMutableVideoComposition(propertiesOf: asset)
+    let video = AVMutableVideoComposition()
     // Keep AVFoundation from converting standard color before Illume places it in HDR.
     let signal = spec.mode == .sdr2020 || spec.convertSDR == true || overlays.contains { $0.video?.graded == true }
     if overlays.contains(where: { $0.video?.transparent == true }) {
@@ -304,6 +315,8 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
     } else if spec.clips.contains(where: { !$0.isMovie || $0.speed != nil || $0.hold != nil }) {
         // The timeline's own rate would follow stretched frames.
         video.frameDuration = CMTime(value: 1, timescale: 30)
+    } else {
+        video.frameDuration = naturalFrameDuration(of: asset)
     }
     video.colorPrimaries = sdr ? AVVideoColorPrimaries_ITU_R_709_2 : AVVideoColorPrimaries_ITU_R_2020
     video.colorYCbCrMatrix = sdr ? AVVideoYCbCrMatrix_ITU_R_709_2 : AVVideoYCbCrMatrix_ITU_R_2020

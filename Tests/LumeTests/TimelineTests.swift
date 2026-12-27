@@ -24,7 +24,8 @@ final class TimelineTests: XCTestCase {
     }
 
     /// `color` receives the frame and whether the pixel is in the right half.
-    private func movie(_ name: String, width: Int, height: Int, frames: Int, hlg: Bool = false, color: (Int, Bool) -> [UInt8]) async throws {
+    private func movie(_ name: String, width: Int, height: Int, frames: Int, rate: Int32 = 30, hlg: Bool = false,
+                       color: (Int, Bool) -> [UInt8]) async throws {
         let writer = try AVAssetWriter(outputURL: root.appendingPathComponent(name), fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.proRes422, AVVideoWidthKey: width, AVVideoHeightKey: height,
@@ -54,10 +55,10 @@ final class TimelineTests: XCTestCase {
                 }
             }
             CVPixelBufferUnlockBaseAddress(pixels, [])
-            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: Int64(frame), timescale: 30)))
+            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: Int64(frame), timescale: rate)))
         }
         input.markAsFinished()
-        writer.endSession(atSourceTime: CMTime(value: Int64(frames), timescale: 30))
+        writer.endSession(atSourceTime: CMTime(value: Int64(frames), timescale: rate))
         await writer.finishWriting()
         XCTAssertEqual(writer.status, .completed)
     }
@@ -71,7 +72,8 @@ final class TimelineTests: XCTestCase {
         try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: root.appendingPathComponent(name))
     }
 
-    private func tone(_ name: String, seconds: Double, amplitude: Double, from start: Double = 0) throws {
+    private func tone(_ name: String, seconds: Double, amplitude: Double, from start: Double = 0,
+                      settings: [String: Any]? = nil) throws {
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
         let count = Int(seconds * 48000)
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)))
@@ -81,7 +83,19 @@ final class TimelineTests: XCTestCase {
                 buffer.floatChannelData?[channel][frame] = Double(frame) < start * 48000 ? 0 : Float(amplitude * sin(2 * .pi * 997 * Double(frame) / 48000))
             }
         }
-        try AVAudioFile(forWriting: root.appendingPathComponent(name), settings: format.settings).write(from: buffer)
+        try AVAudioFile(forWriting: root.appendingPathComponent(name), settings: settings ?? format.settings).write(from: buffer)
+    }
+
+    /// Lossless sound that opens like any other file but cannot be decoded.
+    private func damagedTone(_ name: String) throws {
+        try tone(name, seconds: 1, amplitude: 0.25, settings: [AVFormatIDKey: kAudioFormatAppleLossless, AVSampleRateKey: 48000,
+                                                              AVNumberOfChannelsKey: 2, AVEncoderBitDepthHintKey: 16])
+        let file = root.appendingPathComponent(name)
+        var data = try Data(contentsOf: file)
+        let box = try XCTUnwrap(data.range(of: Data("mdat".utf8)))
+        let size = data[(box.lowerBound - 4)..<box.lowerBound].reduce(0) { $0 << 8 | Int($1) }
+        for index in box.upperBound..<(box.lowerBound - 4 + size) { data[index] ^= 0xA5 }
+        try data.write(to: file)
     }
 
     /// Colors at points given as fractions of the frame, from the top left.
@@ -214,6 +228,52 @@ final class TimelineTests: XCTestCase {
         }
     }
 
+    func testPicturesNeedNoSoundMix() async throws {
+        try tone("voice.wav", seconds: 1, amplitude: 0.25)
+        try tone("music.wav", seconds: 4, amplitude: 0.25)
+        try damagedTone("damaged.m4a")
+        let settings = #"{"thresholdDB":-40,"floor":0.1,"attack":0.05,"hold":0.05,"release":0.05}"#
+        func ducked(under voice: String) throws -> URL {
+            try recipe(#""clips":[{"duration":4}],"audioTracks":[{"file":"\#(voice)","voice":true},{"file":"music.wav","audio":{"ducking":\#(settings)}}]"#)
+        }
+        func frame(_ preview: LumeKit.Preview) async throws -> Data {
+            var data = Data()
+            try await preview.frames(start: 1, count: 1, step: 1) { data = $1 }
+            return data
+        }
+        let file = try ducked(under: "voice.wav")
+        let full = try await Preview(file), silent = try await Preview(file, silent: true)
+        XCTAssertNotNil(full.timeline.mix, "Playback needs the mix")
+        XCTAssertEqual(silent.timeline.asset.duration, full.timeline.asset.duration)
+        let expected = try await frame(full), found = try await frame(silent)
+        XCTAssertEqual(found, expected)
+
+        let damaged = try ducked(under: "damaged.m4a")
+        let picture = try await frame(Preview(damaged, silent: true))
+        XCTAssertEqual(picture, expected, "A picture must not decode the sound")
+        let report = try await check(damaged)
+        XCTAssertFalse(report.ok, "Check still decodes the sound")
+    }
+
+    func testPicturesStillReportAudioMistakes() async throws {
+        try tone("voice.wav", seconds: 1, amplitude: 0.25)
+        let settings = #"{"thresholdDB":-40,"floor":0.1,"attack":0,"hold":0.05,"release":0.05}"#
+        for (audio, message) in [(#""audio":{"volume":0.5}"#, "Missing main audio"),
+                                 (#""audioTracks":[{"file":"voice.wav","audio":{"volume":2}}]"#, "Invalid volume"),
+                                 (#""audioTracks":[{"file":"voice.wav","audio":{"fadeIn":2}}]"#, "Invalid volume or audio fade"),
+                                 (#""audioTracks":[{"file":"voice.wav","audio":{"keyframes":[{"time":3,"volume":1}]}}]"#, "Invalid volume keyframe"),
+                                 (#""audioTracks":[{"file":"voice.wav","audio":{"ducking":\#(settings)}}]"#, "Invalid ducking settings"),
+                                 (#""audioTracks":[{"file":"voice.wav","audio":{"ducking":\#(settings.replacingOccurrences(of: #""attack":0"#, with: #""attack":1"#))}}]"#, "Ducking needs"),
+                                 (#""audioTracks":[{"file":"missing.wav"}]"#, "Cannot read missing.wav")] {
+            do {
+                _ = try await Preview(recipe(#""clips":[{"duration":4}],\#(audio)"#), silent: true)
+                XCTFail("\(message) was not reported")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains(message), "\(error) is not \(message)")
+            }
+        }
+    }
+
     func testSoundStaysInSyncAfterSpeedChanges() async throws {
         // One second of silence, then one second of sound.
         try tone("late.wav", seconds: 2, amplitude: 0.25, from: 1)
@@ -254,11 +314,14 @@ final class TimelineTests: XCTestCase {
         }
         let clean = try await warnings(#"{"style":"title","text":"A clear title","end":3},{"style":"low","text":"With a subtitle","end":3},{"style":"title","text":"Next one","start":3}"#)
         XCTAssertEqual(clean, [])
+        let fades = try await warnings(#"{"style":"title","text":"Opening","end":3,"fadeOut":0.5},{"style":"title","text":"Later","start":3,"fade":0.5}"#)
+        XCTAssertEqual(fades, [])
         let captions = try await warnings((0..<3).map { #"{"style":"low","text":"One small step","highlight":\#($0),"start":\#(Double($0) * 0.5),"end":\#(Double($0 + 1) * 0.5)}"# }.joined(separator: ","))
         XCTAssertEqual(captions, [], "Highlighted captions count as one line")
         for (layers, message) in [
             (#"{"style":"title","text":"First"},{"style":"title","text":"Second"}"#, "overlaps layer 0"),
             (#"{"style":"title","text":"Gone too soon","end":0.4}"#, "shows for 0.4 seconds"),
+            (#"{"style":"title","text":"Opening","fade":0.5}"#, "first frame"),
             (#"{"style":"tiny","text":"Small print"}"#, "too small"),
             (#"{"style":"title","text":"\#(String(repeating: "long ", count: 14))","end":6}"#, "shrinks to"),
             (#"{"style":"title","text":"Outside","keyframes":[{"time":0,"x":-0.2}]}"#, "leaves the frame")] {
@@ -447,5 +510,205 @@ final class TimelineTests: XCTestCase {
         for (found, wanted) in zip(times, [0, 1, 1.9, 2, 3, 3.9]) { XCTAssertEqual(found, wanted, accuracy: 0.001) }
         XCTAssertEqual(times.count, 6)
         XCTAssertEqual(sheetTimes(clips: [0..<500], layers: (0..<200).map { Double($0)..<Double($0 + 1) }, zooms: [], frame: 0.1).count, 48)
+    }
+
+    /// Clips, layers and sounds cut from one file share it, whatever order the cuts are in.
+    func testManyCutsFromOneMovie() async throws {
+        let shades = [red, green, blue]
+        try await movie("source.mov", width: 160, height: 90, frames: 90) { frame, _ in shades[frame / 30] }
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("alias.mov"),
+                                                   withDestinationURL: root.appendingPathComponent("source.mov"))
+        let cuts = (0..<60).map { index in
+            let start = Double(index % 3) + 0.2
+            return #"{"file":"\#(index % 2 == 0 ? "source.mov" : "alias.mov")","start":\#(start),"end":\#(start + 0.5)}"#
+        }
+        let layers = #""layers":[{"style":"pip","file":"source.mov","sourceStart":2.2,"start":0,"end":0.5}]"#
+        let styles = #"{"pip":{"kind":"video","x":0,"y":0,"width":0.25,"height":0.25}}"#
+        let file = try recipe(#""clips":[\#(cuts.joined(separator: ","))],\#(layers)"#, styles: styles)
+        let preview = try await Preview(file)
+        XCTAssertEqual(preview.duration, 30, accuracy: 0.001)
+        expect(try await colors(file, at: 0.25, [(0.1, 0.9), (0.5, 0.5)]), [blue, red], "layer over the first cut")
+        for (index, shade) in [(1, green), (2, blue), (31, green), (59, blue)] {
+            expect(try await colors(file, at: Double(index) * 0.5 + 0.25, [(0.5, 0.5)]), [shade], "cut \(index)")
+        }
+
+        let missing = try recipe(#""clips":[\#(cuts.joined(separator: ",")),{"file":"gone.mov"}]"#)
+        let report = try await check(missing)
+        XCTAssertEqual(report.errors.map(\.message), ["Cannot read gone.mov"])
+    }
+
+    func testReplacedMovieIsReadAgain() async throws {
+        let (red, blue) = (red, blue)
+        try await movie("take.mov", width: 160, height: 90, frames: 30) { _, _ in red }
+        try await movie("retake.mov", width: 160, height: 90, frames: 60) { _, _ in blue }
+        let file = try recipe(#""clips":[{"file":"take.mov"},{"file":"take.mov"}]"#)
+        let before = try await Preview(file)
+        XCTAssertEqual(before.duration, 2, accuracy: 0.001)
+        _ = try FileManager.default.replaceItemAt(root.appendingPathComponent("take.mov"), withItemAt: root.appendingPathComponent("retake.mov"))
+        let after = try await Preview(file)
+        XCTAssertEqual(after.duration, 4, accuracy: 0.001)
+        expect(try await colors(file, at: 1.5, [(0.5, 0.5)]), [blue], "replaced movie")
+    }
+
+    func testTimelineOpensEachFileOnce() async throws {
+        let red = red
+        try await movie("source.mov", width: 160, height: 90, frames: 3) { _, _ in red }
+        let library = MediaLibrary(root: root)
+        let first = try await library.open("source.mov"), second = try await library.open("source.mov")
+        XCTAssertTrue(first === second)
+    }
+
+    /// Without `fps`, exports follow the rate AVFoundation picks for the timeline.
+    func testFrameRateMatchesAVFoundation() async throws {
+        let red = red
+        let rates: [Int32] = [24, 25, 30, 60]
+        for rate in rates {
+            try await movie("\(rate).mov", width: 160, height: 90, frames: Int(rate) * 2, rate: rate) { _, _ in red }
+        }
+        let library = MediaLibrary(root: root)
+        /// Each track is a list of rates and seconds. A rate of zero leaves a gap.
+        func timeline(_ tracks: [[(rate: Int32, seconds: Double)]], speed: Double = 1) async throws -> AVMutableComposition {
+            let composition = AVMutableComposition()
+            for clips in tracks {
+                let track = try XCTUnwrap(composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
+                var cursor = CMTime.zero
+                for clip in clips {
+                    let length = CMTime(seconds: clip.seconds, preferredTimescale: 60000)
+                    if clip.rate == 0 {
+                        track.insertEmptyTimeRange(CMTimeRange(start: cursor, duration: length))
+                        cursor = cursor + length
+                        continue
+                    }
+                    let source = try await library.open("\(clip.rate).mov")
+                    let video = try await source.loadTracks(withMediaType: .video)[0]
+                    cursor = cursor + (try insert(CMTimeRange(start: .zero, duration: length), of: video, into: track, at: cursor, speed: speed))
+                }
+            }
+            return composition
+        }
+        var timelines = [
+            "mixed rates": try await timeline([[(24, 1.5), (60, 0.4), (25, 1)]]),
+            "faster layer": try await timeline([[(24, 2)], [(0, 1), (60, 0.5)]]),
+            "slower layer": try await timeline([[(60, 2)], [(0, 1), (24, 0.5)]]),
+            "gap": try await timeline([[(25, 1), (0, 1), (25, 0.5)]]),
+            "changed speed": try await timeline([[(30, 1), (24, 1.1)]], speed: 1.3),
+            "empty track": try await timeline([[]]),
+            "only a gap": try await timeline([[(0, 1)]])
+        ]
+        for rate in rates { timelines["\(rate) fps"] = try await timeline([[(rate, 1), (rate, 0.3)]]) }
+        for (name, composition) in timelines {
+            let expected = try await AVMutableVideoComposition.videoComposition(withPropertiesOf: composition)
+            XCTAssertEqual(naturalFrameDuration(of: composition), expected.frameDuration, name)
+        }
+    }
+
+    /// Counts how often the shots are worked out instead of read from the cache.
+    private func speakerRuns(_ body: String, styles: String = "{}", cache: URL, during work: () throws -> Void = {}) async throws -> Int {
+        let recipe = try loadRecipe(recipe(body, styles: styles))
+        let sources = sourceStates(recipe.clips, root: root)
+        let asset = try await prepare(recipe, root: root, scope: nil, graphics: .denied).asset
+        let found = [Shot(time: 0, center: 0.3, pan: false), Shot(time: 0.6, center: 1.0 / 3, pan: true), Shot(time: 1.2, center: 0.7, pan: false)]
+        var runs = 0
+        let shots = try await speakerPath(asset, clips: recipe.clips, root: root, sources: sources, cache: cache) { _ in
+            runs += 1
+            try work()
+            return found
+        }
+        XCTAssertEqual(shots.map(\.time), found.map(\.time))
+        XCTAssertEqual(shots.map(\.center), found.map(\.center))
+        XCTAssertEqual(shots.map(\.pan), found.map(\.pan))
+        return runs
+    }
+
+    private func speakerCache() throws -> URL {
+        let cache = root.appendingPathComponent("cache")
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        return cache
+    }
+
+    func testSpeakersAreFoundAgainOnlyWhenThePictureChanges() async throws {
+        let manager = FileManager.default
+        let (red, green) = (red, green)
+        try await movie("a.mov", width: 320, height: 180, frames: 60) { _, _ in red }
+        try await movie("b.mov", width: 320, height: 180, frames: 60) { _, _ in green }
+        try tone("music.wav", seconds: 2, amplitude: 0.1)
+        let file = root.appendingPathComponent("a.mov"), date = Date(timeIntervalSince1970: 1_700_000_000)
+        try manager.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+        let cache = try speakerCache(), unused = cache.appendingPathComponent("unused.json")
+        try Data("[]".utf8).write(to: unused)
+        try manager.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -31 * 24 * 3600)], ofItemAtPath: unused.path)
+        func expectRuns(_ wanted: Int, _ body: String, styles: String = "{}", _ message: String, line: UInt = #line) async throws {
+            let runs = try await speakerRuns(body, styles: styles, cache: cache)
+            XCTAssertEqual(runs, wanted, message, line: line)
+        }
+        // The plain clip uses a movie that Illume touches on every run.
+        let clip = #""clips":[{"file":"a.mov","end":1.5},{"duration":0.5}]"#
+        try await expectRuns(1, clip, "first run")
+        XCTAssertFalse(manager.fileExists(atPath: unused.path), "Kept shots nobody used for a month")
+        try await expectRuns(0, clip, "same recipe")
+        try await expectRuns(0, clip + #","layers":[{"text":"Hi","style":"title"}]"#,
+                             styles: #"{"title":{"kind":"text","x":0,"y":0,"width":1,"height":0.2}}"#, "caption")
+        try await expectRuns(0, clip + #","audioTracks":[{"file":"music.wav"}]"#, "music")
+        for change in [#"{"file":"a.mov","end":1.4},{"duration":0.6}"#, #"{"file":"a.mov","start":0.1,"end":1.6},{"duration":0.5}"#,
+                       #"{"file":"a.mov","end":1.5,"speed":1.5},{"duration":1}"#, #"{"file":"a.mov","end":1,"hold":0.5},{"duration":0.5}"#,
+                       #"{"duration":0.5},{"file":"a.mov","end":1.5}"#, #"{"file":"b.mov","end":1.5},{"duration":0.5}"#] {
+            try await expectRuns(1, #""clips":[\#(change)]"#, change)
+        }
+
+        // Another file with the same name, size and modification date.
+        let other = root.appendingPathComponent("other.mov")
+        try manager.copyItem(at: file, to: other)
+        try manager.setAttributes([.modificationDate: date], ofItemAtPath: other.path)
+        try manager.removeItem(at: file)
+        try manager.moveItem(at: other, to: file)
+        try await expectRuns(1, clip, "replaced movie")
+        try await expectRuns(0, clip, "same replaced movie")
+    }
+
+    func testDamagedSpeakerCacheIsIgnored() async throws {
+        let manager = FileManager.default
+        let red = red
+        try await movie("a.mov", width: 320, height: 180, frames: 60) { _, _ in red }
+        let cache = try speakerCache(), clip = #""clips":[{"file":"a.mov"}]"#
+        var runs = try await speakerRuns(clip, cache: cache)
+        XCTAssertEqual(runs, 1)
+        let name = try XCTUnwrap(manager.contentsOfDirectory(atPath: cache.path).first)
+        let saved = cache.appendingPathComponent(name), whole = try Data(contentsOf: saved)
+        func shots(_ times: Double..., center: Double = 0.5) -> Data {
+            Data("[\(times.map { "{\"time\":\($0),\"center\":\(center)}" }.joined(separator: ","))]".utf8)
+        }
+        for damage in [Data(), whole.prefix(whole.count / 2), Data("[]".utf8), shots(0, 0.6, 1.2, center: 7), shots(0, 0.6),
+                       shots(0, 1.2), shots(0.6, 1.2), shots(0, 1.2, 0.6, 1.4), shots(0, 0.6, 1.2, 2, 2.4),
+                       Data(#"{"version":2,"shots":[{"time":0,"center":0.5}]}"#.utf8)] {
+            try damage.write(to: saved)
+            runs = try await speakerRuns(clip, cache: cache)
+            XCTAssertEqual(runs, 1, String(decoding: damage, as: UTF8.self))
+            runs = try await speakerRuns(clip, cache: cache)
+            XCTAssertEqual(runs, 0, "Did not replace the damaged file")
+        }
+
+        try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: saved.path)
+        try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: cache.path)
+        defer { try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cache.path) }
+        runs = try await speakerRuns(clip, cache: cache)
+        XCTAssertEqual(runs, 1, "Unreadable file in a read-only folder")
+        runs = try await speakerRuns(clip, cache: root.appendingPathComponent("a.mov"))
+        XCTAssertEqual(runs, 1, "Cache folder is a file")
+    }
+
+    func testUnfinishedSpeakerAnalysisIsNotKept() async throws {
+        let red = red
+        try await movie("a.mov", width: 320, height: 180, frames: 30) { _, _ in red }
+        let cache = try speakerCache(), clip = #""clips":[{"file":"a.mov"}]"#
+        for error in [CancellationError(), Failure("No speaker found")] as [Error] {
+            do {
+                _ = try await speakerRuns(clip, cache: cache) { throw error }
+                XCTFail("Expected \(error)")
+            } catch {}
+        }
+        // The movie is saved again while Illume is still looking at the old one.
+        let file = root.appendingPathComponent("a.mov")
+        _ = try await speakerRuns(clip, cache: cache) { try Data(contentsOf: file).write(to: file) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), [])
     }
 }

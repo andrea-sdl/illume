@@ -37,14 +37,15 @@ public struct Preview {
     public let graphics: [PlacedGraphic]
 
     /// Set `showing` to the first and last second you need, to skip graphics projects outside them.
+    /// Set `silent` when you only need pictures, to skip measuring and mixing the sound.
     public init(_ path: URL, scope: MediaScope? = nil, edit: String? = nil, graphics access: GraphicsAccess = .denied,
-                showing times: (first: Double, last: Double)? = nil) async throws {
+                showing times: (first: Double, last: Double)? = nil, silent: Bool = false) async throws {
         var recipe = try Self.recipe(path, scope: scope, edit: edit)
         try access.check(recipe)
         if let times { recipe.skipGraphics(before: times.first, after: times.last) }
         try require(recipe.mode != .audio, "Preview requires video")
         let root = path.deletingLastPathComponent()
-        timeline = try await prepare(recipe, root: root, scope: scope, graphics: access)
+        timeline = try await prepare(recipe, root: root, scope: scope, graphics: access, silent: silent)
         graphics = try PlacedGraphic.list(timeline.recipe, root: root, duration: timeline.duration.seconds)
     }
 
@@ -68,8 +69,14 @@ public struct Preview {
         // An unfinished recipe has no readable projects. Its own date is enough.
         if let recipe = try? recipe(path, scope: scope, edit: edit) {
             let root = path.deletingLastPathComponent()
+            var fingerprints = [URL: String]()
             for layer in recipe.layers ?? [] {
-                if let project = try? recipe.graphicsProject(layer, root: root) { parts.append((try? project.fingerprint()) ?? "") }
+                guard let project = try? recipe.graphicsProject(layer, root: root) else { continue }
+                // Read a shared project once, but keep one part per layer: its composition can
+                // disappear from a folder that the fingerprint skips.
+                let fingerprint = fingerprints[project.folder] ?? (try? project.fingerprint()) ?? ""
+                fingerprints[project.folder] = fingerprint
+                parts.append(fingerprint)
             }
         }
         return parts.joined(separator: " ")

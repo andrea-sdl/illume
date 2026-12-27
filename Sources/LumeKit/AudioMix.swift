@@ -77,13 +77,16 @@ struct MixInput {
     let settings: AudioSettings
     let start, duration: Double
 
-    func parameters(sidechain: [AudioLevels]) throws -> AVAudioMixInputParameters {
+    func check(hasSidechain: Bool) throws {
         try settings.check(duration: duration)
+        try require(settings.ducking == nil || hasSidechain, "Ducking needs clips with sound or an audio track with \"voice\": true")
+    }
+
+    func parameters(sidechain: [AudioLevels]) -> AVAudioMixInputParameters {
         let parameters = AVMutableAudioMixInputParameters(track: track)
         let duck = settings.ducking
         var ranges = [Range<Double>]()
         if let duck {
-            try require(!sidechain.isEmpty, "Ducking needs clips with sound or an audio track with \"voice\": true")
             ranges = sidechain.flatMap { $0.activeRanges(threshold: duck.thresholdDB, hold: duck.hold) }.filter {
                 $0.upperBound + duck.release > start && $0.lowerBound - duck.attack < start + duration
             }.sorted { $0.lowerBound < $1.lowerBound }
@@ -101,26 +104,24 @@ struct MixInput {
             let gain = settings.gain(at: max(0, min(duration, t-start)), duration: duration)
             return Float(gain * (duck?.gain(at: t, ranges: ranges) ?? 1))
         }
-        var previous = ticks[0]
-        var value = level(previous)
-        parameters.setVolume(value, at: CMTime(value: previous, timescale: 60000))
-        for tick in ticks.dropFirst() {
-            let next = level(tick)
-            if value != next {
-                let range = CMTimeRange(start: CMTime(value: previous, timescale: 60000),
-                                        end: CMTime(value: tick, timescale: 60000))
-                parameters.setVolumeRamp(fromStartVolume: value, toEndVolume: next, timeRange: range)
-            }
-            previous = tick
-            value = next
+        let volumes = ticks.map(level)
+        // Set the first volume before the ramps, because it would erase one that starts at the same time.
+        parameters.setVolume(volumes[0], at: CMTime(value: ticks[0], timescale: 60000))
+        // AVFoundation walks past every earlier ramp to add one, so add the last ramp first.
+        // In playing order, an hour of ducked music can take more than a minute.
+        for index in ticks.indices.dropFirst().reversed() where volumes[index-1] != volumes[index] {
+            let range = CMTimeRange(start: CMTime(value: ticks[index-1], timescale: 60000),
+                                    end: CMTime(value: ticks[index], timescale: 60000))
+            parameters.setVolumeRamp(fromStartVolume: volumes[index-1], toEndVolume: volumes[index], timeRange: range)
         }
         return parameters
     }
 }
 
 /// Ducking follows the clips' sound and every audio track marked as a voice.
+/// `silent` still checks the settings, but measures no sound and returns no mix.
 func makeAudioMix(_ asset: AVMutableComposition, main: AVCompositionTrack?, voices: [AVCompositionTrack] = [],
-                  settings: AudioSettings?, overlays: [MixInput], duration: Double) throws -> AVAudioMix? {
+                  settings: AudioSettings?, overlays: [MixInput], duration: Double, silent: Bool = false) throws -> AVAudioMix? {
     guard settings != nil || !overlays.isEmpty else { return nil }
     var inputs = overlays
     if let settings {
@@ -128,23 +129,26 @@ func makeAudioMix(_ asset: AVMutableComposition, main: AVCompositionTrack?, voic
         try require(settings.ducking == nil, "Set ducking on an overlay to follow the main audio")
         inputs.append(MixInput(track: main, settings: settings, start: 0, duration: duration))
     }
+    let sidechain = [main].compactMap { $0 } + voices
+    for input in inputs { try input.check(hasSidechain: !sidechain.isEmpty) }
+    if silent { return nil }
     var levels = [AudioLevels]()
     if overlays.contains(where: { $0.settings.ducking != nil }) {
-        levels = try ([main].compactMap { $0 } + voices).map { try AudioLevels.read(asset, track: $0) }
+        levels = try sidechain.map { try AudioLevels.read(asset, track: $0) }
     }
     let mix = AVMutableAudioMix()
-    mix.inputParameters = try inputs.map { try $0.parameters(sidechain: levels) }
+    mix.inputParameters = inputs.map { $0.parameters(sidechain: levels) }
     return mix
 }
 
 /// Places the recipe's audio tracks and returns the ones that count as voices.
-func addAudioTracks(_ tracks: [AudioTrack], to asset: AVMutableComposition, root: URL,
+func addAudioTracks(_ tracks: [AudioTrack], to asset: AVMutableComposition, library: MediaLibrary,
                     duration: Double) async throws -> (inputs: [MixInput], voices: [AVCompositionTrack]) {
     var inputs = [MixInput]()
     var voices = [AVCompositionTrack]()
     for track in tracks {
         try Task.checkCancellation()
-        let source = try await openMedia(track.file, root: root)
+        let source = try await library.open(track.file)
         guard let sound = try await selectAudio(source, preferStereo: true) else { throw Failure("No audio: \(track.file)") }
         let available = try await sound.load(.timeRange)
         let start = track.start ?? 0, offset = track.sourceStart ?? 0
