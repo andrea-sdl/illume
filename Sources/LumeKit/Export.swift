@@ -169,6 +169,8 @@ struct Timeline {
     let firstTransfer: String?
     let hasAudio: Bool
     let segments: [Segment]
+    /// Every picture in clips and layers.
+    let pictures: [Picture]
 }
 
 /// `silent` leaves out the audio mix. The sound stays on the timeline, because it can set its length.
@@ -203,7 +205,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
             let whole = try await track.load(.timeRange)
             try video.insertTimeRange(whole, of: track, at: cursor)
             video.scaleTimeRange(CMTimeRange(start: cursor, duration: whole.duration), toDuration: length)
-            add(try clip.file.map { .picture(try loadPicture($0, root: root)) } ?? .blank)
+            add(try clip.file.map { .picture(try Picture($0, root: root)) } ?? .blank)
             try Zoom.check(clip.zooms ?? [], duration: seconds)
             cursor = cursor + length
             continue
@@ -301,9 +303,13 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     }
     var composition: AVVideoComposition?
     var overlays = [MixInput]()
+    var pictures = segments.compactMap(\.picture)
     if !audioOnly && spec.mode != .copy {
         try await spec.renderGraphics(root: root, duration: cursor.seconds, access: graphics)
-        (composition, overlays) = try await render(asset, spec, root, canvas, segments: segments, library: library, sources: sources)
+        let rendered = try await render(asset, spec, root, canvas, segments: segments, library: library, sources: sources)
+        composition = rendered.composition
+        overlays = rendered.audio
+        pictures += rendered.pictures
     }
     let added = try await addAudioTracks(spec.audioTracks ?? [], to: asset, library: library, duration: cursor.seconds)
     overlays += added.inputs
@@ -311,5 +317,5 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
                                overlays: overlays, duration: cursor.seconds, silent: silent)
     return Timeline(recipe: spec, asset: asset, composition: composition, mix: mix,
                     duration: cursor, canvas: canvas, preset: preset, firstTransfer: firstTransfer,
-                    hasAudio: hasAudio || !overlays.isEmpty, segments: segments)
+                    hasAudio: hasAudio || !overlays.isEmpty, segments: segments, pictures: pictures)
 }

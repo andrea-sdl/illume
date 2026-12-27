@@ -26,9 +26,16 @@ test -x "$bin/illume-stabilize"
 python3 verify-cli.py "$bin/illume"
 python3 verify-mcp.py "$bin/illume"
 if [[ -n "$media" ]]; then
-  python3 verify-audio.py "$bin/illume"
-  python3 verify-overlays.py "$bin/illume"
-  python3 verify-motion.py "$bin/illume-stabilize"
+  # Each check has its own temporary folder, so they can run together.
+  python3 verify-audio.py "$bin/illume" &
+  checks=($!)
+  python3 verify-overlays.py "$bin/illume" &
+  checks+=($!)
+  python3 verify-motion.py "$bin/illume-stabilize" &
+  checks+=($!)
+  failed=
+  for check in "${checks[@]}"; do wait "$check" || failed=1; done
+  [[ -z "$failed" ]] || { echo "A media check failed" >&2; exit 1; }
 fi
 if [[ -n "$movie" ]]; then
   python3 verify-mcp.py "$bin/illume" "$movie"

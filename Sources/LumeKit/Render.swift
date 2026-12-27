@@ -7,7 +7,7 @@ private struct Overlay {
     let layer: Layer
     enum Content {
         case still(CIImage)
-        case picture(CIImage, CGRect, Double)
+        case picture(Picture, CGRect, Double)
         case video(VideoLayer, CGRect, Double)
     }
     let content: Content
@@ -53,7 +53,7 @@ private struct Overlay {
             content = .still(try drawText(l, s, box: box, canvas: canvas, color: color).image)
         case .image:
             guard let path = l.file else { throw Failure("Image missing") }
-            content = .picture(try loadPicture(path, root: root), box, opacity)
+            content = .picture(try Picture(path, root: root), box, opacity)
         case .video:
             let video = try await VideoLayer(l, in: asset, library: library, duration: duration, mode: mode)
             content = .video(video, box, opacity)
@@ -183,7 +183,8 @@ func naturalFrameDuration(of asset: AVComposition) -> CMTime {
 }
 
 func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas: CGSize, segments: [Segment],
-            library: MediaLibrary, sources: [String]?) async throws -> (AVVideoComposition, [MixInput]) {
+            library: MediaLibrary, sources: [String]?) async throws
+    -> (composition: AVVideoComposition, audio: [MixInput], pictures: [Picture]) {
     guard let gpu = MTLCreateSystemDefaultDevice() else { throw Failure("Metal unavailable") }
     let sdr = spec.mode == .sdr
     guard let space = colorSpace(for: spec.mode),
@@ -209,6 +210,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
     var prepared = [Overlay]()
     var audio = [MixInput]()
     var trackIDs = [CMPersistentTrackID]()
+    var pictures = [Picture]()
     for layer in spec.layers ?? [] where layer.enabled != false {
         let look = try layer.look(in: styles)
         let a = layer.start ?? 0, b = layer.end ?? duration
@@ -218,6 +220,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
             trackIDs.append(source.id)
             if let input = source.audio { audio.append(input) }
         }
+        if case .picture(let picture, _, _) = overlay.content { pictures.append(picture) }
         prepared.append(overlay)
     }
     let overlays = prepared
@@ -268,7 +271,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
             if mapper != nil { options[.colorSpace] = space }
             let buffer = try mapper?.convert(source) ?? source
             frame = CIImage(cvPixelBuffer: buffer, options: options).transformed(by: orientation).movedToOrigin()
-        case .picture(let picture): frame = picture
+        case .picture(let picture): frame = picture.image
         case .blank: break
         }
         if let picture = frame { frame = place(picture, segment, at: time) }
@@ -284,7 +287,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
             case .still(let still):
                 image = still
             case .picture(let picture, let box, let opacity):
-                image = overlay.show(picture, in: box, at: time).alphaScaled(opacity)
+                image = overlay.show(picture.image, in: box, at: time).alphaScaled(opacity)
             case .video(let video, let box, let opacity):
                 image = overlay.show(try video.frame(request, managed: managed, white: white), in: box, at: time).alphaScaled(opacity)
             }
@@ -325,5 +328,5 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
     if spec.mode == .sdr2020 {
         video.colorTransferFunction = kCVImageBufferTransferFunction_ITU_R_2020 as String
     }
-    return (video, audio)
+    return (video, audio, pictures)
 }

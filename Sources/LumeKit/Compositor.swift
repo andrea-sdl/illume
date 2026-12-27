@@ -6,15 +6,15 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol {
     let enablePostProcessing = false
     let containsTweening = true
     let passthroughTrackID = kCMPersistentTrackID_Invalid
-    private let sourceIDs: [CMPersistentTrackID]
-    var requiredSourceTrackIDs: [NSValue]? { sourceIDs.map { NSNumber(value: $0) } }
     let trackID: CMPersistentTrackID
+    let overlays: [CMPersistentTrackID]
+    var requiredSourceTrackIDs: [NSValue]? { ([trackID] + overlays).map { NSNumber(value: $0) } }
     let draw: @Sendable (CVPixelBuffer, CVPixelBuffer, AVAsynchronousVideoCompositionRequest) throws -> Void
 
     init(track: AVAssetTrack, duration: CMTime, overlays: [CMPersistentTrackID], draw: @escaping @Sendable (CVPixelBuffer, CVPixelBuffer, AVAsynchronousVideoCompositionRequest) throws -> Void) {
         timeRange = CMTimeRange(start: .zero, duration: duration)
         trackID = track.trackID
-        sourceIDs = [track.trackID] + overlays
+        self.overlays = overlays
         self.draw = draw
     }
 }
