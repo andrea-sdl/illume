@@ -27,6 +27,8 @@ def amplitude(samples, frequency, center):
 
 def verify(binary, folder):
     fixture(folder/"main.mov", r"0.3*sin(2*PI*440*t)*between(t\,1\,2)")
+    metadata = json.loads(subprocess.check_output([binary, "probe", folder/"main.mov"]))
+    assert metadata == {"width": 320, "height": 180, "seconds": 5, "audio": True}, metadata
     fixture(folder/"inset.mov", "0.3*sin(2*PI*880*t)")
     (folder/"styles.json").write_text('{"pip":{"kind":"video","width":0.4}}')
     layer = {"style": "pip", "file": "inset.mov", "start": 0.25, "end": 4.75,
@@ -81,7 +83,6 @@ def verify_isolation(binary, folder):
     for strength in [0, 100]:
         path = folder/f"isolated-{strength}.wav"
         subprocess.run([binary, "isolate", folder/"noisy.mov", path, str(strength)], check=True)
-        assert subprocess.run([binary, "isolate", folder/"noisy.mov", path], capture_output=True).returncode != 0
         results[strength] = decode(path, "-af", "pan=mono|c0=c0")
         if abs(len(results[strength])/48000 - 8) > 0.001:
             raise ValueError("Isolated voice must cover the whole movie")

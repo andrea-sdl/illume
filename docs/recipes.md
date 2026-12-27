@@ -14,6 +14,12 @@ To read this guide in a terminal, run `illume guide` for a short start and
 
 ## Start with one recipe
 
+Before choosing cuts, run `illume probe input.mov` in the terminal. The JSON
+reports the movie duration in `seconds`, the first video track’s display
+`width` and `height` after rotation, and whether an `audio` track exists.
+An audio track may be silent. Audio-only files have no video track and fail
+this check.
+
 Run a recipe with `illume` and a new output file name.
 
 ```sh

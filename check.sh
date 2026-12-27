@@ -18,9 +18,8 @@ cd "$(dirname "$0")"
 bin=.build/release
 
 swift --version
-# @testable changes how every module compiles, so the tests keep their own build folder.
-swift test -c release --scratch-path .build/testing
-swift build -c release
+# This also builds the programs that the checks below run.
+swift test -c release
 "$bin/illume" --version
 test -x "$bin/illume-focus"
 test -x "$bin/illume-stabilize"
