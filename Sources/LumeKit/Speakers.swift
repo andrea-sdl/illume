@@ -114,6 +114,10 @@ func readFrames<Row: Sendable>(_ asset: AVAsset, count: Int, like generator: AVA
                                analyze: @escaping @Sendable (CGImage) throws -> Row) async throws -> [Row]? {
     guard let track = try await asset.loadTracks(withMediaType: .video).first as? AVCompositionTrack,
           track.preferredTransform.isIdentity else { return nil }
+    // Every ProRes picture is a keyframe, so one pass gains little, and its decoder reads
+    // hundreds of megabytes ahead.
+    let codecs = track.formatDescriptions.map { CMFormatDescriptionGetMediaSubType($0 as! CMFormatDescription) }
+    guard codecs.allSatisfy({ $0 == kCMVideoCodecType_H264 || $0 == kCMVideoCodecType_HEVC }) else { return nil }
     // Compare two pictures from each movie, as size and color can change between movies.
     // The first finds a difference early, and the second helps when a movie starts black.
     var samples = [Int: CGImage]()

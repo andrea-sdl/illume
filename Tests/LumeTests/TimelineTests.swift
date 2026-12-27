@@ -27,11 +27,14 @@ final class TimelineTests: XCTestCase {
     private func movie(_ name: String, width: Int, height: Int, frames: Int, rate: Int32 = 30, hlg: Bool = false,
                        codec: AVVideoCodecType = .proRes422, color: (Int, Bool) -> [UInt8]) async throws {
         let writer = try AVAssetWriter(outputURL: root.appendingPathComponent(name), fileType: .mov)
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+        var settings: [String: Any] = [
             AVVideoCodecKey: codec, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoColorPropertiesKey: [AVVideoColorPrimariesKey: hlg ? AVVideoColorPrimaries_ITU_R_2020 : AVVideoColorPrimaries_ITU_R_709_2,
                                         AVVideoTransferFunctionKey: hlg ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_ITU_R_709_2,
-                                        AVVideoYCbCrMatrixKey: hlg ? AVVideoYCbCrMatrix_ITU_R_2020 : AVVideoYCbCrMatrix_ITU_R_709_2]])
+                                        AVVideoYCbCrMatrixKey: hlg ? AVVideoYCbCrMatrix_ITU_R_2020 : AVVideoYCbCrMatrix_ITU_R_709_2]]
+        // Ten bits, like ProRes and HDR phone movies.
+        if codec == .hevc { settings[AVVideoCompressionPropertiesKey] = [AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel] }
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height])
@@ -206,7 +209,7 @@ final class TimelineTests: XCTestCase {
     }
 
     func testReadsTheSamePicturesAsTheGenerator() async throws {
-        for (name, codec) in [("eight.mov", AVVideoCodecType.h264), ("ten.mov", .proRes422)] {
+        for (name, codec) in [("eight.mov", AVVideoCodecType.h264), ("ten.mov", .hevc), ("keyframes.mov", .proRes422)] {
             // Every frame has its own color, so a neighbor cannot pass for the right one.
             try await movie(name, width: 320, height: 180, frames: 90, codec: codec) { frame, right in
                 [UInt8(frame * 2), UInt8(right ? 200 : 40), UInt8(220 - frame * 2)]
@@ -226,12 +229,25 @@ final class TimelineTests: XCTestCase {
             generator.requestedTimeToleranceAfter = generator.requestedTimeToleranceBefore
             let count = Int(ceil(cursor.seconds * 5))
             let read = try await readFrames(timeline, count: count, like: generator) { $0.dataProvider?.data as Data? }
+            if codec == .proRes422 {
+                XCTAssertNil(read, "ProRes takes too much memory to read ahead")
+                continue
+            }
             let pictures = try XCTUnwrap(read, name)
             XCTAssertEqual(pictures.count, count)
             for step in pictures.indices {
                 let expected = try await generator.image(at: CMTime(value: Int64(step), timescale: 5)).image
                 XCTAssertEqual(pictures[step], expected.dataProvider?.data as Data?, "\(name) at step \(step)")
             }
+
+            // A reader that starts inside a held frame can wait forever.
+            let held = AVMutableComposition()
+            let still = try XCTUnwrap(held.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
+            let moment = CMTimeRange(start: CMTime(value: 1, timescale: 2), duration: CMTime(value: 1, timescale: 600))
+            try still.insertTimeRange(moment, of: track, at: .zero)
+            still.scaleTimeRange(CMTimeRange(start: .zero, duration: moment.duration), toDuration: CMTime(value: 2, timescale: 1))
+            let waiting = try await readFrames(held, count: 10, like: AVAssetImageGenerator(asset: held)) { _ in true }
+            XCTAssertEqual(waiting?.count, 10, "\(name) starts with a held frame")
 
             video.preferredTransform = CGAffineTransform(rotationAngle: .pi)
             let turned = try await readFrames(timeline, count: count, like: generator) { _ in true }
