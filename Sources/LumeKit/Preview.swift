@@ -92,6 +92,11 @@ public struct Preview {
         let item = AVPlayerItem(asset: timeline.asset)
         item.videoComposition = timeline.composition
         item.audioMix = timeline.mix
+        // Playback cannot wait for a picture to decode, so get them ready without delaying the player.
+        let pictures = timeline.pictures
+        Task.detached(priority: .userInitiated) {
+            for picture in pictures { _ = picture.image }
+        }
         return item
     }
 
