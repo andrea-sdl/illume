@@ -21,19 +21,26 @@ private func detect(_ image: CGImage) throws -> [SpeakerSample?] {
 }
 
 /// The analysis reads every part of the timeline, so keep the shots until the picture changes.
-/// `sources` is the state of the movies before they were opened. Without it nothing is kept.
+/// `sources` is the state of the movies before they were opened. Without it the cache is not used.
 /// A cache that cannot be read or written only costs time.
 func speakerPath(_ asset: AVComposition, clips: [Clip], root: URL, sources: [String]?, cache: URL? = nil,
                  analyze: (AVAsset) async throws -> [Shot] = findSpeakers) async throws -> [Shot] {
-    guard let sources, let cache = try? cache ?? mediaCache() else { return try await analyze(asset) }
+    guard let sources, let cache = try? cache ?? speakerCache() else { return try await analyze(asset) }
     let saved = cache.appendingPathComponent(speakerKey(asset, sources: sources) + ".json")
     if reuse(saved), let shots: [Shot] = try? load(saved), usable(shots, duration: asset.duration.seconds) { return shots }
     let shots = try await analyze(asset)
     // A movie replaced during the analysis would leave shots that match neither version.
     guard sourceStates(clips, root: root) == sources else { return shots }
     try? JSONEncoder().encode(shots).write(to: saved, options: .atomic)
-    removeOldMovies(in: cache)
+    removeOldMovies(in: cache, types: ["json"])
     return shots
+}
+
+private func speakerCache() throws -> URL {
+    let folder = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        .appendingPathComponent("Illume/speakers")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    return folder
 }
 
 /// Path, size and dates of each movie. The attribute date also changes when another file takes
@@ -71,10 +78,12 @@ private func speakerKey(_ asset: AVComposition, sources: [String]) -> String {
     return digest(parts)
 }
 
-/// A damaged file can still be valid JSON.
+/// A damaged file can still be valid JSON. The analysis leaves at most 0.8 seconds between shots,
+/// and after the last one, so a longer gap means that some are missing.
 private func usable(_ shots: [Shot], duration: Double) -> Bool {
-    guard shots.first?.time == 0, let last = shots.last, last.time < duration else { return false }
-    return shots.allSatisfy { (0...1).contains($0.center) } && zip(shots, shots.dropFirst()).allSatisfy { $0.time < $1.time }
+    guard shots.first?.time == 0, shots.allSatisfy({ (0...1).contains($0.center) }) else { return false }
+    let times = shots.map(\.time)
+    return zip(times, times.dropFirst() + [duration]).allSatisfy { $0 < $1 && $1 - $0 < 0.9 }
 }
 
 // Two seated speakers, one on each side. Sample the edited timeline so all

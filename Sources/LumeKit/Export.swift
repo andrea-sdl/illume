@@ -129,7 +129,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     var firstTransfer: String?
     var segments = [Segment]()
     // Read before the movies open, to notice one that changes while Illume works.
-    let sources = spec.followSpeakers == true ? sourceStates(spec.clips, root: root) : nil
+    var sources = spec.followSpeakers == true ? sourceStates(spec.clips, root: root) : nil
     // Clips on an SDR timeline can differ, because each one is placed on the frame by itself.
     let flexible = spec.mode == .sdr
     for clip in spec.clips {
@@ -161,6 +161,8 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
         let range = CMTimeRange(start:start,end:end)
         if let video {
             guard let track = try await source.loadTracks(withMediaType:.video).first else { throw Failure("No video: \(name)") }
+            // Its picture is in another file, which can change unnoticed.
+            if sources != nil, try await !track.load(.isSelfContained) { sources = nil }
             let transform = try await track.load(.preferredTransform)
             let size = try await track.load(.naturalSize)
             let rect = CGRect(origin:.zero,size:size).applying(transform).standardized

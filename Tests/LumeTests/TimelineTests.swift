@@ -312,7 +312,7 @@ final class TimelineTests: XCTestCase {
         let recipe = try loadRecipe(recipe(body, styles: styles))
         let sources = sourceStates(recipe.clips, root: root)
         let asset = try await prepare(recipe, root: root, scope: nil, graphics: .denied).asset
-        let found = [Shot(time: 0, center: 0.3, pan: false), Shot(time: 0.4, center: 1.0 / 3, pan: true)]
+        let found = [Shot(time: 0, center: 0.3, pan: false), Shot(time: 0.6, center: 1.0 / 3, pan: true), Shot(time: 1.2, center: 0.7, pan: false)]
         var runs = 0
         let shots = try await speakerPath(asset, clips: recipe.clips, root: root, sources: sources, cache: cache) { _ in
             runs += 1
@@ -373,14 +373,18 @@ final class TimelineTests: XCTestCase {
     func testDamagedSpeakerCacheIsIgnored() async throws {
         let manager = FileManager.default
         let red = red
-        try await movie("a.mov", width: 320, height: 180, frames: 30) { _, _ in red }
+        try await movie("a.mov", width: 320, height: 180, frames: 60) { _, _ in red }
         let cache = try speakerCache(), clip = #""clips":[{"file":"a.mov"}]"#
         var runs = try await speakerRuns(clip, cache: cache)
         XCTAssertEqual(runs, 1)
         let name = try XCTUnwrap(manager.contentsOfDirectory(atPath: cache.path).first)
         let saved = cache.appendingPathComponent(name), whole = try Data(contentsOf: saved)
-        for damage in [Data(), whole.prefix(whole.count / 2), Data("[]".utf8), Data(#"[{"time":0,"center":7}]"#.utf8),
-                       Data(#"[{"time":0,"center":0.5},{"time":90,"center":0.5}]"#.utf8)] {
+        func shots(_ times: Double..., center: Double = 0.5) -> Data {
+            Data("[\(times.map { "{\"time\":\($0),\"center\":\(center)}" }.joined(separator: ","))]".utf8)
+        }
+        for damage in [Data(), whole.prefix(whole.count / 2), Data("[]".utf8), shots(0, 0.6, 1.2, center: 7), shots(0, 0.6),
+                       shots(0, 1.2), shots(0.6, 1.2), shots(0, 1.2, 0.6, 1.4), shots(0, 0.6, 1.2, 2, 2.4),
+                       Data(#"{"version":2,"shots":[{"time":0,"center":0.5}]}"#.utf8)] {
             try damage.write(to: saved)
             runs = try await speakerRuns(clip, cache: cache)
             XCTAssertEqual(runs, 1, String(decoding: damage, as: UTF8.self))
