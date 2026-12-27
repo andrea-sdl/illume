@@ -128,18 +128,20 @@ enum MCP {
         Tool("render", "Render a trusted local recipe into a new MOV, MP4 or M4A file. Run check first. Layers can name a HyperFrames or Remotion project folder if the user started the server with --allow-projects.", ["recipe", "output"])
     ]
 
-    /// How many recent calls the server keeps before it stops reading ahead, so a client cannot fill memory.
+    /// The server stops reading ahead at this many calls or bytes, so a client cannot fill memory.
     private static let callLimit = 64
+    private static let byteLimit = 1024 * 1024
 
     static func serve(scope: MediaScope, allowProjects: Bool) async throws {
         // Recent calls in order, including finished ones. Each waits for the one before it.
-        var calls = [(id: NSObject, task: Task<Void, Never>)]()
+        var calls = [(id: NSObject, size: Int, task: Task<Void, Never>)]()
+        var size = 0
         var bytes = Data()
         var overflow = false
         // Keep reading while calls run so a client can ping and cancel, even with more calls waiting.
         for try await byte in FileHandle.standardInput.bytes {
             if byte != 10 {
-                if bytes.count < 1024 * 1024 { bytes.append(byte) }
+                if bytes.count < byteLimit { bytes.append(byte) }
                 else { overflow = true }
                 continue
             }
@@ -152,10 +154,12 @@ enum MCP {
                 calls.last { $0.id == id }?.task.cancel()
                 continue
             }
-            let tool = (request?["params"] as? Object)?["name"] as? String
-            // The guide is fixed text, so it needs no place in the order. Other calls can depend on earlier ones.
-            if !overflow, method == "tools/call", tool != "guide", let id = request?["id"] as? NSObject {
-                if calls.count == callLimit { await calls.removeFirst().task.value }
+            if !overflow, method == "tools/call", let id = request?["id"] as? NSObject {
+                while calls.count == callLimit || size + bytes.count > byteLimit {
+                    let oldest = calls.removeFirst()
+                    await oldest.task.value
+                    size -= oldest.size
+                }
                 let previous = calls.last?.task
                 let task = Task.detached {
                     await previous?.value
@@ -163,7 +167,8 @@ enum MCP {
                     let result = await respond(line, scope: scope, allowProjects: allowProjects)
                     if !Task.isCancelled { send(result) }
                 }
-                calls.append((id, task))
+                calls.append((id, bytes.count, task))
+                size += bytes.count
             } else {
                 send(await respond(line, scope: scope, allowProjects: allowProjects))
             }

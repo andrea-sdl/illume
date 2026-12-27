@@ -37,7 +37,7 @@ def tool(name, fail=False, **arguments):
 
 
 def queued_calls():
-    """A running export must not keep the server from reading pings, the guide and cancellations."""
+    """A running export must not keep the server from reading pings and cancellations."""
     with tempfile.TemporaryDirectory(dir=allowed) as folder:
         root = Path(folder)
         recipe = root / "long.json"
@@ -61,16 +61,19 @@ def queued_calls():
         call(3, "notes", movie=str(movie))
         # A number and a string are different IDs.
         call("3", "notes", movie=str(movie))
+        # Player calls keep their place too. These fail on their arguments, before they reach a player.
+        call("seek", "seek", seconds=-1)
+        call("status", "status", extra=True)
         call("guide", "guide")
         send({"method": "ping", "id": "ping"})
         cancel(2)
         cancel("3")
         cancel(1)
         call(4, "notes", movie=str(movie))
-        replies = [json.loads(server.stdout.readline()) for _ in range(4)]
+        replies = [json.loads(server.stdout.readline()) for _ in range(6)]
         # Cancelled calls never reply, and the calls behind them keep their order.
-        assert [r["id"] for r in replies] == ["guide", "ping", 3, 4], [r["id"] for r in replies]
-        assert not any(r["result"].get("isError") for r in replies), replies
+        assert [r["id"] for r in replies] == ["ping", 3, "seek", "status", "guide", 4], [r["id"] for r in replies]
+        assert [r["id"] for r in replies if r["result"].get("isError")] == ["seek", "status"], replies
         assert set(root.iterdir()) == before, "A cancelled export left a file"
     print("Calls behind a running export passed")
 
