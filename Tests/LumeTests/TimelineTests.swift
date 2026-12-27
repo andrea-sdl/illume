@@ -24,7 +24,7 @@ final class TimelineTests: XCTestCase {
     }
 
     /// `color` receives the frame and whether the pixel is in the right half.
-    private func movie(_ name: String, width: Int, height: Int, frames: Int, color: (Int, Bool) -> [UInt8]) async throws {
+    private func movie(_ name: String, width: Int, height: Int, frames: Int, rate: Int32 = 30, color: (Int, Bool) -> [UInt8]) async throws {
         let writer = try AVAssetWriter(outputURL: root.appendingPathComponent(name), fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.proRes422, AVVideoWidthKey: width, AVVideoHeightKey: height,
@@ -54,10 +54,10 @@ final class TimelineTests: XCTestCase {
                 }
             }
             CVPixelBufferUnlockBaseAddress(pixels, [])
-            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: Int64(frame), timescale: 30)))
+            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: Int64(frame), timescale: rate)))
         }
         input.markAsFinished()
-        writer.endSession(atSourceTime: CMTime(value: Int64(frames), timescale: 30))
+        writer.endSession(atSourceTime: CMTime(value: Int64(frames), timescale: rate))
         await writer.finishWriting()
         XCTAssertEqual(writer.status, .completed)
     }
@@ -367,5 +367,95 @@ final class TimelineTests: XCTestCase {
         for (found, wanted) in zip(times, [0, 1, 1.9, 2, 3, 3.9]) { XCTAssertEqual(found, wanted, accuracy: 0.001) }
         XCTAssertEqual(times.count, 6)
         XCTAssertEqual(sheetTimes(clips: [0..<500], layers: (0..<200).map { Double($0)..<Double($0 + 1) }, zooms: [], frame: 0.1).count, 48)
+    }
+
+    /// Clips, layers and sounds cut from one file share it, whatever order the cuts are in.
+    func testManyCutsFromOneMovie() async throws {
+        let shades = [red, green, blue]
+        try await movie("source.mov", width: 160, height: 90, frames: 90) { frame, _ in shades[frame / 30] }
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("alias.mov"),
+                                                   withDestinationURL: root.appendingPathComponent("source.mov"))
+        let cuts = (0..<60).map { index in
+            let start = Double(index % 3) + 0.2
+            return #"{"file":"\#(index % 2 == 0 ? "source.mov" : "alias.mov")","start":\#(start),"end":\#(start + 0.5)}"#
+        }
+        let layers = #""layers":[{"style":"pip","file":"source.mov","sourceStart":2.2,"start":0,"end":0.5}]"#
+        let styles = #"{"pip":{"kind":"video","x":0,"y":0,"width":0.25,"height":0.25}}"#
+        let file = try recipe(#""clips":[\#(cuts.joined(separator: ","))],\#(layers)"#, styles: styles)
+        let preview = try await Preview(file)
+        XCTAssertEqual(preview.duration, 30, accuracy: 0.001)
+        expect(try await colors(file, at: 0.25, [(0.1, 0.9), (0.5, 0.5)]), [blue, red], "layer over the first cut")
+        for (index, shade) in [(1, green), (2, blue), (31, green), (59, blue)] {
+            expect(try await colors(file, at: Double(index) * 0.5 + 0.25, [(0.5, 0.5)]), [shade], "cut \(index)")
+        }
+
+        let missing = try recipe(#""clips":[\#(cuts.joined(separator: ",")),{"file":"gone.mov"}]"#)
+        let report = try await check(missing)
+        XCTAssertEqual(report.errors.map(\.message), ["Cannot read gone.mov"])
+    }
+
+    func testReplacedMovieIsReadAgain() async throws {
+        let (red, blue) = (red, blue)
+        try await movie("take.mov", width: 160, height: 90, frames: 30) { _, _ in red }
+        try await movie("retake.mov", width: 160, height: 90, frames: 60) { _, _ in blue }
+        let file = try recipe(#""clips":[{"file":"take.mov"},{"file":"take.mov"}]"#)
+        let before = try await Preview(file)
+        XCTAssertEqual(before.duration, 2, accuracy: 0.001)
+        _ = try FileManager.default.replaceItemAt(root.appendingPathComponent("take.mov"), withItemAt: root.appendingPathComponent("retake.mov"))
+        let after = try await Preview(file)
+        XCTAssertEqual(after.duration, 4, accuracy: 0.001)
+        expect(try await colors(file, at: 1.5, [(0.5, 0.5)]), [blue], "replaced movie")
+    }
+
+    func testTimelineOpensEachFileOnce() async throws {
+        let red = red
+        try await movie("source.mov", width: 160, height: 90, frames: 3) { _, _ in red }
+        let library = MediaLibrary(root: root)
+        let first = try await library.open("source.mov"), second = try await library.open("source.mov")
+        XCTAssertTrue(first === second)
+    }
+
+    /// Without `fps`, exports follow the rate AVFoundation picks for the timeline.
+    func testFrameRateMatchesAVFoundation() async throws {
+        let red = red
+        let rates: [Int32] = [24, 25, 30, 60]
+        for rate in rates {
+            try await movie("\(rate).mov", width: 160, height: 90, frames: Int(rate) * 2, rate: rate) { _, _ in red }
+        }
+        let library = MediaLibrary(root: root)
+        /// Each track is a list of rates and seconds. A rate of zero leaves a gap.
+        func timeline(_ tracks: [[(rate: Int32, seconds: Double)]], speed: Double = 1) async throws -> AVMutableComposition {
+            let composition = AVMutableComposition()
+            for clips in tracks {
+                let track = try XCTUnwrap(composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
+                var cursor = CMTime.zero
+                for clip in clips {
+                    let length = CMTime(seconds: clip.seconds, preferredTimescale: 60000)
+                    if clip.rate == 0 {
+                        track.insertEmptyTimeRange(CMTimeRange(start: cursor, duration: length))
+                        cursor = cursor + length
+                        continue
+                    }
+                    let source = try await library.open("\(clip.rate).mov")
+                    let video = try await source.loadTracks(withMediaType: .video)[0]
+                    cursor = cursor + (try insert(CMTimeRange(start: .zero, duration: length), of: video, into: track, at: cursor, speed: speed))
+                }
+            }
+            return composition
+        }
+        var timelines = [
+            "mixed rates": try await timeline([[(24, 1.5), (60, 0.4), (25, 1)]]),
+            "faster layer": try await timeline([[(24, 2)], [(0, 1), (60, 0.5)]]),
+            "slower layer": try await timeline([[(60, 2)], [(0, 1), (24, 0.5)]]),
+            "gap": try await timeline([[(25, 1), (0, 1), (25, 0.5)]]),
+            "changed speed": try await timeline([[(30, 1), (24, 1.1)]], speed: 1.3),
+            "empty track": try await timeline([[]]),
+            "only a gap": try await timeline([[(0, 1)]])
+        ]
+        for rate in rates { timelines["\(rate) fps"] = try await timeline([[(rate, 1), (rate, 0.3)]]) }
+        for (name, composition) in timelines {
+            let expected = try await AVMutableVideoComposition.videoComposition(withPropertiesOf: composition)
+            XCTAssertEqual(naturalFrameDuration(of: composition), expected.frameDuration, name)
+        }
     }
 }
