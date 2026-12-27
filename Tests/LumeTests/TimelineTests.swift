@@ -134,6 +134,35 @@ final class TimelineTests: XCTestCase {
         XCTAssertEqual(report.errors.first?.message, "Clips have different sizes. Set layout to join them")
     }
 
+    /// Decoding every screenshot made one frame of a long slideshow take seconds.
+    func testPicturesLoadWhenAFrameShowsThem() async throws {
+        let names = ["red.png", "green.png", "logo.png"]
+        for (name, color) in zip(names, [red, green, blue]) { try picture(name, width: 192, height: 108, color: color) }
+        let file = try recipe(#""clips":[{"file":"red.png","duration":1},{"file":"green.png","duration":1}],"layers":[{"style":"logo","file":"logo.png","end":1}]"#,
+                              styles: #"{"logo":{"kind":"image","x":0.8,"y":0,"width":0.2,"height":0.2}}"#)
+        let preview = try await Preview(file)
+        XCTAssertEqual(preview.timeline.pictures.map(\.isLoaded), [false, false, false])
+
+        // An open preview keeps the pictures it started with.
+        for name in names { try FileManager.default.removeItem(at: root.appendingPathComponent(name)) }
+        var frame = Data()
+        try await preview.frames(start: 1.5, count: 1, step: 1) { frame = $1 }
+        XCTAssertEqual(preview.timeline.pictures.map(\.isLoaded), [false, true, false])
+        var pixel = [Int](repeating: 0, count: 4)
+        try XCTUnwrap(NSBitmapImageRep(data: frame)).getPixel(&pixel, atX: 20, y: 20)
+        expect([try pixel.prefix(3).map { try XCTUnwrap(UInt8(exactly: $0)) }], [green])
+
+        _ = preview.playerItem()
+        for _ in 0..<500 where !preview.timeline.pictures.allSatisfy(\.isLoaded) { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(preview.timeline.pictures.allSatisfy(\.isLoaded), "Playback prepares every picture")
+    }
+
+    func testCheckReportsAnUnreadablePicture() async throws {
+        try Data("not a picture".utf8).write(to: root.appendingPathComponent("bad.png"))
+        let report = try await check(recipe(#""clips":[{"file":"bad.png","duration":1}]"#))
+        XCTAssertEqual(report.errors.first?.message, "Cannot read picture bad.png")
+    }
+
     /// The encoder used to store a dark background as gray until it caught up.
     func testFirstFrameKeepsTheBackgroundColor() async throws {
         let file = try recipe(#""clips":[{"duration":1}]"#)
