@@ -273,6 +273,36 @@ final class TimelineTests: XCTestCase {
         }
     }
 
+    func testVoicesReadAloneMatchTheTimeline() async throws {
+        try tone("voice.wav", seconds: 1.3, amplitude: 0.25, from: 0.1)
+        let asset = AVMutableComposition()
+        let tracks = try [0, 0.013, 7.1234, 3600].map {
+            try JSONDecoder().decode(AudioTrack.self, from: Data(#"{"file":"voice.wav","start":\#($0),"voice":true}"#.utf8))
+        }
+        let voices = try await addAudioTracks(tracks, to: asset, library: MediaLibrary(root: root), duration: 3602).voices
+        for voice in voices {
+            let expected = try AudioLevels.read(asset, track: voice).db
+            let found = try AudioLevels.read(asset, voice: voice).db
+            XCTAssertEqual(found.count, expected.count)
+            // The system can split the same samples differently, which rounds the last digits differently.
+            let worst = zip(found, expected).map { abs($0 - $1) }.max() ?? .infinity
+            XCTAssertLessThan(worst, 1e-5)
+        }
+    }
+
+    func testManyLateVoicesStayFast() async throws {
+        try tone("voice.wav", seconds: 1, amplitude: 0.25)
+        try tone("music.wav", seconds: 1, amplitude: 0.25)
+        let ducking = #"{"thresholdDB":-40,"floor":0.1,"attack":0.05,"hold":0.05,"release":0.05}"#
+        let voices = (0..<20).map { #"{"file":"voice.wav","start":\#(3500 + 2 * $0),"voice":true}"# }.joined(separator: ",")
+        let file = try recipe(#""clips":[{"duration":3600}],"audioTracks":[\#(voices),{"file":"music.wav","start":3500,"audio":{"ducking":\#(ducking)}}]"#)
+        let start = clock()
+        let report = try await check(file)
+        XCTAssertTrue(report.ok, report.json)
+        // Takes a tenth of a second of work, or more than ten when each voice is read from the start of the timeline.
+        XCTAssertLessThan(Double(clock() - start) / Double(CLOCKS_PER_SEC), 5)
+    }
+
     func testSoundStaysInSyncAfterSpeedChanges() async throws {
         // One second of silence, then one second of sound.
         try tone("late.wav", seconds: 2, amplitude: 0.25, from: 1)

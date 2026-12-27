@@ -7,7 +7,21 @@ struct AudioLevels {
     static let step = 0.02
     let db: [Double]
 
-    static func read(_ asset: AVAsset, track: AVAssetTrack) throws -> AudioLevels {
+    /// Reads a voice by itself, from just before it starts. A video can have a voice track for each line, and
+    /// reading them on the timeline decodes all the silence before each one and opens every other track again.
+    static func read(_ asset: AVAsset, voice track: AVCompositionTrack) throws -> AudioLevels {
+        let alone = AVMutableComposition()
+        guard let sound = track.segments.last, track.segments.dropLast().allSatisfy(\.isEmpty),
+              let copy = alone.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { return try read(asset, track: track) }
+        let range = sound.timeMapping.target
+        try copy.insertTimeRange(range, of: track, at: range.start)
+        // A whole second is also the start of a 20 ms window and of a sample, so the levels match the timeline.
+        let second = CMTime(value: Int64(range.start.seconds), timescale: 1)
+        return try read(alone, track: copy, from: second)
+    }
+
+    static func read(_ asset: AVAsset, track: AVAssetTrack, from start: CMTime = .zero) throws -> AudioLevels {
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
@@ -16,6 +30,7 @@ struct AudioLevels {
         ])
         guard reader.canAdd(output) else { throw Failure("Cannot decode audio levels") }
         reader.add(output)
+        reader.timeRange = CMTimeRange(start: start, duration: .positiveInfinity)
         guard reader.startReading() else { throw reader.error ?? Failure("Audio analysis failed") }
         var sums = [Double]()
         var counts = [Int]()
