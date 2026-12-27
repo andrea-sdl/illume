@@ -229,15 +229,18 @@ struct Cube {
     let data: Data
     init(_ input: String) throws {
         var size = 0, values = [Float]()
-        for line in input.split(whereSeparator: { $0.isNewline }) {
-            let fields = line.prefix(while: { $0 != "#" }).split(whereSeparator: { $0.isWhitespace })
-            guard let tag = fields.first else { continue }
+        // Splitting text takes about half a second for a large LUT. CubeRow reads
+        // plain rows from the bytes. Every other line comes here.
+        func read(_ text: Substring) throws {
+            let fields = text.prefix(while: { $0 != "#" }).split(whereSeparator: { $0.isWhitespace })
+            guard let tag = fields.first else { return }
             switch tag {
-            case "TITLE": continue
+            case "TITLE": return
             case "LUT_3D_SIZE":
                 guard fields.count == 2, size == 0, let d = Int(fields[1]), (2...65).contains(d)
                 else { throw Failure("Invalid LUT size") }
                 size = d
+                values.reserveCapacity(4*size*size*size)
             case "DOMAIN_MIN", "DOMAIN_MAX":
                 let expected: Float = tag == "DOMAIN_MIN" ? 0 : 1
                 try require(fields.count == 4 && fields.dropFirst().allSatisfy { Float($0) == expected }, "Unsupported LUT domain")
@@ -248,6 +251,21 @@ struct Cube {
                     values.append(v)
                 }
                 values.append(1)
+            }
+        }
+        var input = input
+        try input.withUTF8 { bytes in
+            var row = CubeRow(bytes: bytes)
+            while row.start < bytes.count {
+                if values.count < 4*size*size*size, let color = row.color() {
+                    values.append(color.x)
+                    values.append(color.y)
+                    values.append(color.z)
+                    values.append(1)
+                } else {
+                    let text = String(decoding: row.skip(), as: UTF8.self)
+                    for line in text.split(whereSeparator: { $0.isNewline }) { try read(line) }
+                }
             }
         }
         try require(size > 0 && values.count == 4*size*size*size, "Incomplete LUT")

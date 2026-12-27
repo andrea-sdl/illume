@@ -1,11 +1,12 @@
 import AVFoundation
+import VideoToolbox
 import Vision
 
 struct SpeakerSample {
     let center, opening: Double
 }
 
-private func detect(_ image: CGImage) throws -> [SpeakerSample?] {
+@Sendable private func detect(_ image: CGImage) throws -> [SpeakerSample?] {
     let request = VNDetectFaceLandmarksRequest()
     try VNImageRequestHandler(cgImage: image).perform([request])
     var row = [SpeakerSample?](repeating: nil, count: 2)
@@ -95,13 +96,81 @@ private func findSpeakers(_ asset: AVAsset) async throws -> [Shot] {
     generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 20)
     generator.requestedTimeToleranceAfter = generator.requestedTimeToleranceBefore
     let duration = try await asset.load(.duration).seconds
+    let count = Int(ceil(duration * 5))
+    if let rows = try await readFrames(asset, count: count, like: generator, analyze: detect) { return try speakerShots(rows) }
     var rows = [[SpeakerSample?]]()
-    for i in 0..<Int(ceil(duration * 5)) {
+    for i in 0..<count {
         try Task.checkCancellation()
         let frame = try await generator.image(at: CMTime(value: Int64(i), timescale: 5))
         rows.append(try detect(frame.image))
     }
     return try speakerShots(rows)
+}
+
+/// Analyzes the picture at every fifth of a second in one pass over the timeline. For each picture,
+/// the generator decodes again from the keyframe before it, which takes most of its time.
+/// Returns nil when the pictures could differ from the generator's.
+func readFrames<Row: Sendable>(_ asset: AVAsset, count: Int, like generator: AVAssetImageGenerator,
+                               analyze: @escaping @Sendable (CGImage) throws -> Row) async throws -> [Row]? {
+    guard let track = try await asset.loadTracks(withMediaType: .video).first as? AVCompositionTrack,
+          track.preferredTransform.isIdentity else { return nil }
+    // Every ProRes picture is a keyframe, so one pass gains little, and its decoder reads
+    // hundreds of megabytes ahead.
+    let codecs = track.formatDescriptions.map { CMFormatDescriptionGetMediaSubType($0 as! CMFormatDescription) }
+    guard codecs.allSatisfy({ $0 == kCMVideoCodecType_H264 || $0 == kCMVideoCodecType_HEVC }) else { return nil }
+    // Compare two pictures from each movie, as size and color can change between movies.
+    // The first finds a difference early, and the second helps when a movie starts black.
+    var samples = [Int: CGImage]()
+    var seen = Set<String>()
+    for segment in track.segments where !segment.isEmpty {
+        let shown = segment.timeMapping.target
+        let steps = [shown.start.seconds, shown.start.seconds + shown.duration.seconds / 2].map { Int(ceil($0 * 5)) }
+            .filter { $0 < count && shown.containsTime(CMTime(value: Int64($0), timescale: 5)) }
+        guard !steps.isEmpty, seen.insert("\(segment.sourceURL?.path ?? "") \(segment.sourceTrackID)").inserted else { continue }
+        for step in steps { samples[step] = try? await generator.image(at: CMTime(value: Int64(step), timescale: 5)).image }
+    }
+    guard let model = samples.values.first, let reader = try? AVAssetReader(asset: asset) else { return nil }
+    // The generator keeps the precision of movies with more than 8 bits.
+    let format = model.bitsPerComponent == 16 ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA
+    let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+        kCVPixelBufferPixelFormatTypeKey as String: format,
+        kCVPixelBufferWidthKey as String: model.width, kCVPixelBufferHeightKey as String: model.height])
+    output.alwaysCopiesSampleData = false
+    guard reader.canAdd(output) else { return nil }
+    reader.add(output)
+    guard reader.startReading() else { return nil }
+    defer { reader.cancelReading() }
+
+    return try await withThrowingTaskGroup(of: (Int, Row).self) { group in
+        var rows = [Row?](repeating: nil, count: count)
+        var step = 0
+        var current: CVPixelBuffer?
+        while step < count {
+            try Task.checkCancellation()
+            let next = output.copyNextSampleBuffer()
+            if next == nil, reader.status != .completed { return nil }
+            if let next, next.imageBuffer == nil { continue }
+            // Each picture stays until the next one starts.
+            while step < count, next.map({ CMTime(value: Int64(step), timescale: 5) < $0.presentationTimeStamp }) ?? true {
+                var image: CGImage?
+                guard let current, VTCreateCGImageFromCVPixelBuffer(current, options: nil, imageOut: &image) == noErr,
+                      let image else { return nil }
+                if let sample = samples[step], !samePicture(image, sample) { return nil }
+                // A few at a time, so that waiting pictures do not fill the memory.
+                if step >= 4, let (done, row) = try await group.next() { rows[done] = row }
+                group.addTask { [step] in (step, try analyze(image)) }
+                step += 1
+            }
+            current = next?.imageBuffer
+        }
+        for try await (done, row) in group { rows[done] = row }
+        return rows.compactMap { $0 }
+    }
+}
+
+private func samePicture(_ a: CGImage, _ b: CGImage) -> Bool {
+    a.width == b.width && a.height == b.height && a.bytesPerRow == b.bytesPerRow && a.bitmapInfo == b.bitmapInfo
+        && a.colorSpace == b.colorSpace && a.dataProvider?.data == b.dataProvider?.data
 }
 
 func speakerShots(_ rows: [[SpeakerSample?]]) throws -> [Shot] {

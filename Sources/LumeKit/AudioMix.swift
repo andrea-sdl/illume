@@ -134,7 +134,8 @@ func makeAudioMix(_ asset: AVMutableComposition, main: AVCompositionTrack?, voic
     if silent { return nil }
     var levels = [AudioLevels]()
     if overlays.contains(where: { $0.settings.ducking != nil }) {
-        levels = try sidechain.map { try AudioLevels.read(asset, track: $0) }
+        levels = try [main].compactMap { $0 }.map { try AudioLevels.read(asset, track: $0) } +
+            voices.map { try AudioLevels.read(asset, voice: $0) }
     }
     let mix = AVMutableAudioMix()
     mix.inputParameters = inputs.map { $0.parameters(sidechain: levels) }

@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import VideoToolbox
 import XCTest
 @testable import LumeKit
 
@@ -27,11 +28,14 @@ final class TimelineTests: XCTestCase {
     private func movie(_ name: String, width: Int, height: Int, frames: Int, rate: Int32 = 30, hlg: Bool = false,
                        codec: AVVideoCodecType = .proRes422, color: (Int, Bool) -> [UInt8]) async throws {
         let writer = try AVAssetWriter(outputURL: root.appendingPathComponent(name), fileType: .mov)
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+        var settings: [String: Any] = [
             AVVideoCodecKey: codec, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoColorPropertiesKey: [AVVideoColorPrimariesKey: hlg ? AVVideoColorPrimaries_ITU_R_2020 : AVVideoColorPrimaries_ITU_R_709_2,
                                         AVVideoTransferFunctionKey: hlg ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_ITU_R_709_2,
-                                        AVVideoYCbCrMatrixKey: hlg ? AVVideoYCbCrMatrix_ITU_R_2020 : AVVideoYCbCrMatrix_ITU_R_709_2]])
+                                        AVVideoYCbCrMatrixKey: hlg ? AVVideoYCbCrMatrix_ITU_R_2020 : AVVideoYCbCrMatrix_ITU_R_709_2]]
+        // Ten bits, like ProRes and HDR phone movies.
+        if codec == .hevc { settings[AVVideoCompressionPropertiesKey] = [AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel] }
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height])
@@ -205,6 +209,53 @@ final class TimelineTests: XCTestCase {
         XCTAssertTrue(message?.contains("hold to keep the last frame") == true, message ?? "")
     }
 
+    func testReadsTheSamePicturesAsTheGenerator() async throws {
+        for (name, codec) in [("eight.mov", AVVideoCodecType.h264), ("ten.mov", .hevc), ("keyframes.mov", .proRes422)] {
+            // Every frame has its own color, so a neighbor cannot pass for the right one.
+            try await movie(name, width: 320, height: 180, frames: 90, codec: codec) { frame, right in
+                [UInt8(frame * 2), UInt8(right ? 200 : 40), UInt8(220 - frame * 2)]
+            }
+            let source = AVURLAsset(url: root.appendingPathComponent(name))
+            let tracks = try await source.loadTracks(withMediaType: .video)
+            let track = try XCTUnwrap(tracks.first)
+            let timeline = AVMutableComposition()
+            let video = try XCTUnwrap(timeline.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
+            var cursor = CMTime.zero
+            for (start, end, speed, hold) in [(1.513, 2.747, 1.0, 0.0), (0, 1.01, 0.7, 0.9), (0.333, 0.45, 1, 0), (0.6, 3, 1.6, 0)] {
+                let range = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 60000), end: CMTime(seconds: end, preferredTimescale: 60000))
+                cursor = cursor + (try insert(range, of: track, into: video, at: cursor, speed: speed, hold: hold))
+            }
+            let generator = AVAssetImageGenerator(asset: timeline)
+            generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 20)
+            generator.requestedTimeToleranceAfter = generator.requestedTimeToleranceBefore
+            let count = Int(ceil(cursor.seconds * 5))
+            let read = try await readFrames(timeline, count: count, like: generator) { $0.dataProvider?.data as Data? }
+            if codec == .proRes422 {
+                XCTAssertNil(read, "ProRes takes too much memory to read ahead")
+                continue
+            }
+            let pictures = try XCTUnwrap(read, name)
+            XCTAssertEqual(pictures.count, count)
+            for step in pictures.indices {
+                let expected = try await generator.image(at: CMTime(value: Int64(step), timescale: 5)).image
+                XCTAssertEqual(pictures[step], expected.dataProvider?.data as Data?, "\(name) at step \(step)")
+            }
+
+            // A reader that starts inside a held frame can wait forever.
+            let held = AVMutableComposition()
+            let still = try XCTUnwrap(held.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
+            let moment = CMTimeRange(start: CMTime(value: 1, timescale: 2), duration: CMTime(value: 1, timescale: 600))
+            try still.insertTimeRange(moment, of: track, at: .zero)
+            still.scaleTimeRange(CMTimeRange(start: .zero, duration: moment.duration), toDuration: CMTime(value: 2, timescale: 1))
+            let waiting = try await readFrames(held, count: 10, like: AVAssetImageGenerator(asset: held)) { _ in true }
+            XCTAssertEqual(waiting?.count, 10, "\(name) starts with a held frame")
+
+            video.preferredTransform = CGAffineTransform(rotationAngle: .pi)
+            let turned = try await readFrames(timeline, count: count, like: generator) { _ in true }
+            XCTAssertNil(turned, "The reader does not turn pictures")
+        }
+    }
+
     func testZoomAndRoundedCorners() async throws {
         let (red, blue) = (red, blue)
         try await movie("halves.mov", width: 320, height: 180, frames: 60) { _, right in right ? blue : red }
@@ -301,6 +352,36 @@ final class TimelineTests: XCTestCase {
                 XCTAssertTrue(String(describing: error).contains(message), "\(error) is not \(message)")
             }
         }
+    }
+
+    func testVoicesReadAloneMatchTheTimeline() async throws {
+        try tone("voice.wav", seconds: 1.3, amplitude: 0.25, from: 0.1)
+        let asset = AVMutableComposition()
+        let tracks = try [0, 0.013, 7.1234, 3600].map {
+            try JSONDecoder().decode(AudioTrack.self, from: Data(#"{"file":"voice.wav","start":\#($0),"voice":true}"#.utf8))
+        }
+        let voices = try await addAudioTracks(tracks, to: asset, library: MediaLibrary(root: root), duration: 3602).voices
+        for voice in voices {
+            let expected = try AudioLevels.read(asset, track: voice).db
+            let found = try AudioLevels.read(asset, voice: voice).db
+            XCTAssertEqual(found.count, expected.count)
+            // The system can split the same samples differently, which rounds the last digits differently.
+            let worst = zip(found, expected).map { abs($0 - $1) }.max() ?? .infinity
+            XCTAssertLessThan(worst, 1e-5)
+        }
+    }
+
+    func testManyLateVoicesStayFast() async throws {
+        try tone("voice.wav", seconds: 1, amplitude: 0.25)
+        try tone("music.wav", seconds: 1, amplitude: 0.25)
+        let ducking = #"{"thresholdDB":-40,"floor":0.1,"attack":0.05,"hold":0.05,"release":0.05}"#
+        let voices = (0..<20).map { #"{"file":"voice.wav","start":\#(3500 + 2 * $0),"voice":true}"# }.joined(separator: ",")
+        let file = try recipe(#""clips":[{"duration":3600}],"audioTracks":[\#(voices),{"file":"music.wav","start":3500,"audio":{"ducking":\#(ducking)}}]"#)
+        let start = clock()
+        let report = try await check(file)
+        XCTAssertTrue(report.ok, report.json)
+        // Takes a tenth of a second of work, or more than ten when each voice is read from the start of the timeline.
+        XCTAssertLessThan(Double(clock() - start) / Double(CLOCKS_PER_SEC), 5)
     }
 
     func testSoundStaysInSyncAfterSpeedChanges() async throws {
