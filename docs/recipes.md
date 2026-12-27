@@ -211,7 +211,7 @@ delivery or HDR output.
 
 | Mode | Output file | Purpose and limits |
 | --- | --- | --- |
-| `copy` | `.mov` | Cuts without re-encoding. Cut points depend on keyframes. Disallows `layers`, `lut`, `fps`, `layout`, `stabilization` and `audio`. Joining multiple HEVC clips triggers re-encoding with a warning to keep cuts exact. |
+| `copy` | `.mov` | Cuts without re-encoding. Cut points depend on keyframes. Disallows `layers`, `lut`, `fps`, `layout`, `stabilization` and `audio`. Joins whole HEVC files without re-encoding when they share one format and are safe to copy, such as untrimmed clips from one camera. Other HEVC joins re-encode with a warning to keep cuts exact, and SDR footage then becomes H.264. |
 | `audio` | `.m4a` | Extracts and mixes audio to M4A. Allows `audio` settings and `audioTracks`. Disallows pictures, plain backgrounds, `layers`, `lut`, `fps`, `layout` and `stabilization`. Cannot be previewed. |
 | `sdr` | `.mov` or `.mp4` | Encodes Rec.709 SDR in H.264. Converts HLG and PQ sources to Rec.709 before applying `lut` and `layers`. |
 | `sdr2020` | `.mov` or `.mp4` | Encodes 10-bit HEVC (Main 10) SDR Rec.2020. Accepts SDR Rec.2020 input, or PQ Rec.2020 input with `pqLUT`. Video overlays must be SDR. |

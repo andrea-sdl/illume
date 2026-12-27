@@ -103,6 +103,61 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil,
     return seconds
 }
 
+/// Whether HEVC clips play the same everywhere when their samples are joined as they are.
+/// Each clip must be a whole file that starts on its own, and all files must share one format.
+/// Any doubt means no, because a wrong yes shows broken frames in some players.
+private func canCopyJoin(_ clips: [Clip], library: MediaLibrary) async throws -> Bool {
+    var first: (video: CMFormatDescription, audio: CMFormatDescription?)?
+    for clip in clips {
+        try Task.checkCancellation()
+        guard (clip.start ?? 0) == 0, clip.end == nil, clip.soundtrack == nil else { return false }
+        let source = try await library.open(clip.file ?? "")
+        guard let track = try await source.loadTracks(withMediaType: .video).first else { return false }
+        let (formats, segments) = try await track.load(.formatDescriptions, .segments)
+        let duration = try await source.load(.duration)
+        guard formats.count == 1, let format = formats.first,
+              segments.count == 1, let segment = segments.first, hasPlainTiming(track, in: segment, of: duration),
+              try startsIndependently(track, of: source) else { return false }
+        let audioFormats = try await selectAudio(source, preferStereo: false)?.load(.formatDescriptions) ?? []
+        guard audioFormats.count <= 1 else { return false }
+        let audio = audioFormats.first
+        guard let first else {
+            first = (format, audio)
+            continue
+        }
+        guard CMFormatDescriptionEqual(format, otherFormatDescription: first.video),
+              CMFormatDescriptionEqual(audio, otherFormatDescription: first.audio) else { return false }
+    }
+    return true
+}
+
+/// A trimmed or shifted file keeps frames outside its edit, and some players show them.
+/// Those players also lose sync when sound goes on for a frame or more after the video.
+private func hasPlainTiming(_ track: AVAssetTrack, in segment: AVAssetTrackSegment, of duration: CMTime) -> Bool {
+    let (source, target) = (segment.timeMapping.source, segment.timeMapping.target)
+    guard !segment.isEmpty, source.start == .zero, target == source,
+          let last = track.makeSampleCursor(presentationTimeStamp: .positiveInfinity) else { return false }
+    let frame = last.currentSampleDuration
+    return last.presentationTimeStamp + frame <= source.end && duration - source.end < frame
+}
+
+/// Only an IDR picture resets the decoder. Files without this label can also fail to seek.
+private func startsIndependently(_ track: AVAssetTrack, of source: AVAsset) throws -> Bool {
+    let reader = try AVAssetReader(asset: source)
+    let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+    guard reader.canAdd(output) else { return false }
+    reader.add(output)
+    guard reader.startReading() else { return false }
+    defer { reader.cancelReading() }
+    var sample = output.copyNextSampleBuffer()
+    while let empty = sample, CMSampleBufferGetNumSamples(empty) == 0 { sample = output.copyNextSampleBuffer() }
+    guard let sample, sample.presentationTimeStamp == .zero,
+          let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]],
+          let type = attachments.first?[kCMSampleAttachmentKey_HEVCSyncSampleNALUnitType] as? Int else { return false }
+    let idrTypes = [19, 20]
+    return idrTypes.contains(type)
+}
+
 struct Timeline {
     let recipe: Recipe
     let asset: AVComposition
@@ -181,7 +236,8 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
                 firstTransfer = tf
                 if spec.mode == .copy && spec.clips.count > 1,
                    let format = try await track.load(.formatDescriptions).first,
-                   CMFormatDescriptionGetMediaSubType(format) == kCMVideoCodecType_HEVC {
+                   CMFormatDescriptionGetMediaSubType(format) == kCMVideoCodecType_HEVC,
+                   try await !canCopyJoin(spec.clips, library: library) {
                     // Open GOPs can reference frames outside the edit list.
                     spec.mode = .sdr
                     if tf == AVVideoTransferFunction_ITU_R_2100_HLG { spec.mode = .hlg }
