@@ -37,7 +37,7 @@ public struct Preview {
     public let graphics: [PlacedGraphic]
 
     /// Set `showing` to the first and last second you need, to skip graphics projects outside them.
-    /// Set `silent` when you only need pictures, to skip measuring and mixing the sound.
+    /// Set `silent` when you only need pictures, to skip stretching, measuring and mixing the sound.
     public init(_ path: URL, scope: MediaScope? = nil, edit: String? = nil, graphics access: GraphicsAccess = .denied,
                 showing times: (first: Double, last: Double)? = nil, silent: Bool = false) async throws {
         var recipe = try Self.recipe(path, scope: scope, edit: edit)

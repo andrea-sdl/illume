@@ -173,7 +173,8 @@ struct Timeline {
     let pictures: [Picture]
 }
 
-/// `silent` leaves out the audio mix. The sound stays on the timeline, because it can set its length.
+/// `silent` leaves out the audio mix and skips stretching sound. The sound stays on the timeline,
+/// because it can set its length.
 func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
              graphics: GraphicsAccess, silent: Bool = false) async throws -> Timeline {
     var spec = recipe
@@ -286,7 +287,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
             }
             if overlap.isValid && !overlap.isEmpty {
                 try await insertSound(overlap, of: track, from: sound, into: audio,
-                                      at: clipStart + scaled(overlap.start-start, by: speed), speed: speed)
+                                      at: clipStart + scaled(overlap.start-start, by: speed), speed: speed, silent: silent)
                 hasAudio = true
             } else if audioOnly { throw Failure("No audio in cut") }
         } else if audioOnly || clip.soundtrack != nil { throw Failure("Missing audio: \(name)") }
@@ -306,7 +307,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     var pictures = segments.compactMap(\.picture)
     if !audioOnly && spec.mode != .copy {
         try await spec.renderGraphics(root: root, duration: cursor.seconds, access: graphics)
-        let rendered = try await render(asset, spec, root, canvas, segments: segments, library: library, sources: sources)
+        let rendered = try await render(asset, spec, root, canvas, segments: segments, library: library, sources: sources, silent: silent)
         composition = rendered.composition
         overlays = rendered.audio
         pictures += rendered.pictures

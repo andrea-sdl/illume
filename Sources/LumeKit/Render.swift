@@ -20,7 +20,7 @@ private struct Overlay {
     }
 
     init(_ l: Layer, _ s: Look, _ canvas: CGSize, _ root: URL, _ library: MediaLibrary,
-         asset: AVMutableComposition, duration: Double, mode: Mode) async throws {
+         asset: AVMutableComposition, duration: Double, mode: Mode, silent: Bool = false) async throws {
         let length = (l.end ?? duration) - (l.start ?? 0)
         animation = try l.keyframes.map { try Animation($0, duration: length) }
         try require(l.audio == nil || s.kind == .video, "Layer audio requires video")
@@ -55,7 +55,7 @@ private struct Overlay {
             guard let path = l.file else { throw Failure("Image missing") }
             content = .picture(try Picture(path, root: root), box, opacity)
         case .video:
-            let video = try await VideoLayer(l, in: asset, library: library, duration: duration, mode: mode)
+            let video = try await VideoLayer(l, in: asset, library: library, duration: duration, mode: mode, silent: silent)
             content = .video(video, box, opacity)
         }
     }
@@ -183,7 +183,7 @@ func naturalFrameDuration(of asset: AVComposition) -> CMTime {
 }
 
 func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas: CGSize, segments: [Segment],
-            library: MediaLibrary, sources: [String]?) async throws
+            library: MediaLibrary, sources: [String]?, silent: Bool = false) async throws
     -> (composition: AVVideoComposition, audio: [MixInput], pictures: [Picture]) {
     guard let gpu = MTLCreateSystemDefaultDevice() else { throw Failure("Metal unavailable") }
     let sdr = spec.mode == .sdr
@@ -215,7 +215,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
         let look = try layer.look(in: styles)
         let a = layer.start ?? 0, b = layer.end ?? duration
         try require(a >= 0 && a < b && b <= duration+0.0001 && (layer.fade ?? 0) >= 0 && (layer.fadeOut ?? 0) >= 0, "Invalid overlay times")
-        let overlay = try await Overlay(layer, look, canvas, root, library, asset: asset, duration: duration, mode: spec.mode)
+        let overlay = try await Overlay(layer, look, canvas, root, library, asset: asset, duration: duration, mode: spec.mode, silent: silent)
         if case .video(let source, _, _) = overlay.content {
             trackIDs.append(source.id)
             if let input = source.audio { audio.append(input) }
