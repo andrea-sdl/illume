@@ -24,10 +24,11 @@ final class TimelineTests: XCTestCase {
     }
 
     /// `color` receives the frame and whether the pixel is in the right half.
-    private func movie(_ name: String, width: Int, height: Int, frames: Int, rate: Int32 = 30, color: (Int, Bool) -> [UInt8]) async throws {
+    private func movie(_ name: String, width: Int, height: Int, frames: Int, rate: Int32 = 30,
+                       codec: AVVideoCodecType = .proRes422, color: (Int, Bool) -> [UInt8]) async throws {
         let writer = try AVAssetWriter(outputURL: root.appendingPathComponent(name), fileType: .mov)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.proRes422, AVVideoWidthKey: width, AVVideoHeightKey: height,
+            AVVideoCodecKey: codec, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoColorPropertiesKey: [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
                                         AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
                                         AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2]])
@@ -173,6 +174,40 @@ final class TimelineTests: XCTestCase {
         let long = try recipe(#""clips":[{"duration":4}],"layers":[{"style":"full","file":"steps.mov"}]"#, styles: #"{"full":{"kind":"video"}}"#)
         let message = try await check(long).errors.first?.message
         XCTAssertTrue(message?.contains("hold to keep the last frame") == true, message ?? "")
+    }
+
+    func testReadsTheSamePicturesAsTheGenerator() async throws {
+        for (name, codec) in [("eight.mov", AVVideoCodecType.h264), ("ten.mov", .proRes422)] {
+            // Every frame has its own color, so a neighbor cannot pass for the right one.
+            try await movie(name, width: 320, height: 180, frames: 90, codec: codec) { frame, right in
+                [UInt8(frame * 2), UInt8(right ? 200 : 40), UInt8(220 - frame * 2)]
+            }
+            let source = AVURLAsset(url: root.appendingPathComponent(name))
+            let tracks = try await source.loadTracks(withMediaType: .video)
+            let track = try XCTUnwrap(tracks.first)
+            let timeline = AVMutableComposition()
+            let video = try XCTUnwrap(timeline.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
+            var cursor = CMTime.zero
+            for (start, end, speed, hold) in [(1.513, 2.747, 1.0, 0.0), (0, 1.01, 0.7, 0.9), (0.333, 0.45, 1, 0), (0.6, 3, 1.6, 0)] {
+                let range = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 60000), end: CMTime(seconds: end, preferredTimescale: 60000))
+                cursor = cursor + (try insert(range, of: track, into: video, at: cursor, speed: speed, hold: hold))
+            }
+            let generator = AVAssetImageGenerator(asset: timeline)
+            generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 20)
+            generator.requestedTimeToleranceAfter = generator.requestedTimeToleranceBefore
+            let count = Int(ceil(cursor.seconds * 5))
+            let read = try await readFrames(timeline, count: count, like: generator) { $0.dataProvider?.data as Data? }
+            let pictures = try XCTUnwrap(read, name)
+            XCTAssertEqual(pictures.count, count)
+            for step in pictures.indices {
+                let expected = try await generator.image(at: CMTime(value: Int64(step), timescale: 5)).image
+                XCTAssertEqual(pictures[step], expected.dataProvider?.data as Data?, "\(name) at step \(step)")
+            }
+
+            video.preferredTransform = CGAffineTransform(rotationAngle: .pi)
+            let turned = try await readFrames(timeline, count: count, like: generator) { _ in true }
+            XCTAssertNil(turned, "The reader does not turn pictures")
+        }
     }
 
     func testZoomAndRoundedCorners() async throws {
