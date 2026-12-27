@@ -39,8 +39,11 @@ When a recipe is open in live preview, Illume watches the JSON file every
 restores your playback position:
 
 - Saving can briefly interrupt playback.
-- If the recipe uses `followSpeakers`, speaker analysis runs again on each
-  reload. Switch to manual `shots` for faster iteration.
+- If the recipe uses `followSpeakers`, the first load analyzes the whole
+  timeline, which can take a while. Illume keeps the shots in
+  `~/Library/Caches/Illume` and analyzes again only after you change the cuts,
+  speed or hold of a clip, or a source movie. Text, styles and sound do not
+  matter. Switch to manual `shots` for faster iteration on the cuts themselves.
 - Changing a file in a [graphics project](recipes.md#graphics-from-hyperframes-or-remotion)
   renders it again and reloads the preview. While that runs, `rendering` in
   `illume status` names the project.

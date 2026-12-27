@@ -83,7 +83,8 @@ struct GraphicsProject {
     }
 
     /// Returns the rendered movie, running the tool only when the project changed.
-    func movie(access: GraphicsAccess, cache: URL? = nil) async throws -> URL {
+    /// `fingerprints` holds the projects already read, so layers that share one read its files once.
+    func movie(access: GraphicsAccess, cache: URL? = nil, fingerprints: inout [URL: String]) async throws -> URL {
         let manager = FileManager.default
         let cache = try cache ?? manager.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             .appendingPathComponent("Illume/graphics")
@@ -91,10 +92,22 @@ struct GraphicsProject {
         let command = try findTool()
         let program = command.resolvingSymlinksInPath()
         let updated = try program.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-        let key = try digest(arguments(to: cache) + [folder.path, program.path,
-                                                     String(updated?.timeIntervalSince1970 ?? 0), fingerprint()])
-        let movie = cache.appendingPathComponent(key + ".mov")
+        func place(_ fingerprint: String) -> URL {
+            let key = digest(arguments(to: cache) + [folder.path, program.path,
+                                                     String(updated?.timeIntervalSince1970 ?? 0), fingerprint])
+            return cache.appendingPathComponent(key + ".mov")
+        }
+        if let known = fingerprints[folder] {
+            let movie = place(known)
+            if reuse(movie) { return movie }
+        }
+        // Read the files right before rendering, so the movie is never stored under an older version.
+        let current = try fingerprint()
+        fingerprints[folder] = current
+        let movie = place(current)
         if reuse(movie) { return movie }
+        // Files can change during a render, and tools can write into projects. Read them all again after it.
+        fingerprints.removeAll()
         await access.rendering(name)
         let temporary = cache.appendingPathComponent(UUID().uuidString + ".mov")
         defer { try? manager.removeItem(at: temporary) }
@@ -155,10 +168,10 @@ func reuse(_ movie: URL) -> Bool {
     return true
 }
 
-func removeOldMovies(in cache: URL) {
+func removeOldMovies(in cache: URL, types: Set<String> = ["mov", "caf"]) {
     let manager = FileManager.default
     let files = (try? manager.contentsOfDirectory(at: cache, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-    for file in files where ["mov", "caf"].contains(file.pathExtension) {
+    for file in files where types.contains(file.pathExtension) {
         let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         if let date, date.timeIntervalSinceNow < -30 * 24 * 3600 { try? manager.removeItem(at: file) }
     }
@@ -302,10 +315,11 @@ extension Recipe {
     }
 
     /// Points every graphics layer at its rendered movie.
-    mutating func renderGraphics(root: URL, duration: Double, access: GraphicsAccess) async throws {
+    mutating func renderGraphics(root: URL, duration: Double, access: GraphicsAccess, cache: URL? = nil) async throws {
+        var fingerprints = [URL: String]()
         for (index, layer) in (layers ?? []).enumerated() {
             guard let project = try graphicsProject(layer, root: root) else { continue }
-            let movie = try await project.movie(access: access)
+            let movie = try await project.movie(access: access, cache: cache, fingerprints: &fingerprints)
             layers?[index].rendered = movie
             if layer.end == nil {
                 let length = (try await videoLength(movie) - (layer.sourceStart ?? 0)) / (layer.speed ?? 1) + (layer.hold ?? 0)
