@@ -40,7 +40,7 @@ import LumeKit
                       let count = Int(stream ? args[4] : "1"), let step = Double(stream ? args[5] : "1")
                 else { throw Failure("Use frame recipe.json seconds or stream recipe.json seconds count step") }
                 let preview = try await Preview(URL(fileURLWithPath: args[2]), edit: args.count > length ? args.last : nil,
-                                                graphics: graphics, showing: (start, start + Double(count - 1) * step))
+                                                graphics: graphics, showing: (start, start + Double(count - 1) * step), silent: true)
                 try await preview.frames(start: start, count: count, step: step) { time, data in
                     if stream {
                         let row: [String: Any] = ["seconds": time, "jpeg": data.base64EncodedString()]
@@ -59,7 +59,7 @@ import LumeKit
                 guard args.count == 3 else { throw Failure("Use \(args[1]) with one file") }
                 let file = URL(fileURLWithPath: args[2])
                 if args[1] == "sheet" {
-                    try FileHandle.standardOutput.write(contentsOf: await Preview(file, graphics: graphics).sheet())
+                    try FileHandle.standardOutput.write(contentsOf: await Preview(file, graphics: graphics, silent: true).sheet())
                 } else if args[1] == "loudness" {
                     print(try await measureLoudness(file, graphics: graphics).json)
                 } else {

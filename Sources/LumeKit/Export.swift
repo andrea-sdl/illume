@@ -116,8 +116,9 @@ struct Timeline {
     let segments: [Segment]
 }
 
+/// `silent` leaves out the audio mix. The sound stays on the timeline, because it can set its length.
 func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
-             graphics: GraphicsAccess) async throws -> Timeline {
+             graphics: GraphicsAccess, silent: Bool = false) async throws -> Timeline {
     var spec = recipe
     let audioOnly = spec.mode == .audio
     let asset = AVMutableComposition()
@@ -246,7 +247,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     let added = try await addAudioTracks(spec.audioTracks ?? [], to: asset, root: root, duration: cursor.seconds)
     overlays += added.inputs
     let mix = try makeAudioMix(asset, main: hasAudio ? audio : nil, voices: added.voices, settings: spec.audio,
-                               overlays: overlays, duration: cursor.seconds)
+                               overlays: overlays, duration: cursor.seconds, silent: silent)
     return Timeline(recipe: spec, asset: asset, composition: composition, mix: mix,
                     duration: cursor, canvas: canvas, preset: preset, firstTransfer: firstTransfer,
                     hasAudio: hasAudio || !overlays.isEmpty, segments: segments)

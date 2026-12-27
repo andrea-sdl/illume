@@ -77,13 +77,16 @@ struct MixInput {
     let settings: AudioSettings
     let start, duration: Double
 
-    func parameters(sidechain: [AudioLevels]) throws -> AVAudioMixInputParameters {
+    func check(hasSidechain: Bool) throws {
         try settings.check(duration: duration)
+        try require(settings.ducking == nil || hasSidechain, "Ducking needs clips with sound or an audio track with \"voice\": true")
+    }
+
+    func parameters(sidechain: [AudioLevels]) -> AVAudioMixInputParameters {
         let parameters = AVMutableAudioMixInputParameters(track: track)
         let duck = settings.ducking
         var ranges = [Range<Double>]()
         if let duck {
-            try require(!sidechain.isEmpty, "Ducking needs clips with sound or an audio track with \"voice\": true")
             ranges = sidechain.flatMap { $0.activeRanges(threshold: duck.thresholdDB, hold: duck.hold) }.filter {
                 $0.upperBound + duck.release > start && $0.lowerBound - duck.attack < start + duration
             }.sorted { $0.lowerBound < $1.lowerBound }
@@ -119,8 +122,9 @@ struct MixInput {
 }
 
 /// Ducking follows the clips' sound and every audio track marked as a voice.
+/// `silent` still checks the settings, but measures no sound and returns no mix.
 func makeAudioMix(_ asset: AVMutableComposition, main: AVCompositionTrack?, voices: [AVCompositionTrack] = [],
-                  settings: AudioSettings?, overlays: [MixInput], duration: Double) throws -> AVAudioMix? {
+                  settings: AudioSettings?, overlays: [MixInput], duration: Double, silent: Bool = false) throws -> AVAudioMix? {
     guard settings != nil || !overlays.isEmpty else { return nil }
     var inputs = overlays
     if let settings {
@@ -128,12 +132,15 @@ func makeAudioMix(_ asset: AVMutableComposition, main: AVCompositionTrack?, voic
         try require(settings.ducking == nil, "Set ducking on an overlay to follow the main audio")
         inputs.append(MixInput(track: main, settings: settings, start: 0, duration: duration))
     }
+    let sidechain = [main].compactMap { $0 } + voices
+    for input in inputs { try input.check(hasSidechain: !sidechain.isEmpty) }
+    if silent { return nil }
     var levels = [AudioLevels]()
     if overlays.contains(where: { $0.settings.ducking != nil }) {
-        levels = try ([main].compactMap { $0 } + voices).map { try AudioLevels.read(asset, track: $0) }
+        levels = try sidechain.map { try AudioLevels.read(asset, track: $0) }
     }
     let mix = AVMutableAudioMix()
-    mix.inputParameters = try inputs.map { try $0.parameters(sidechain: levels) }
+    mix.inputParameters = inputs.map { $0.parameters(sidechain: levels) }
     return mix
 }
 
