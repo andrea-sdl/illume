@@ -88,21 +88,38 @@ public func planPauses(_ source: URL, to output: URL, threshold: Double = -50,
 // Compare the last retained frame with the first frame after the edit.
 // Moving both boundaries by the same number of frames preserves pacing.
 struct CutMatcher {
-    let generator: AVAssetImageGenerator
+    let asset: AVAsset
     let fps: Int
 
-    init(asset: AVAsset, fps: Int) {
-        self.fps = fps
-        generator = AVAssetImageGenerator(asset: asset)
+    private func frameGenerator() -> AVAssetImageGenerator {
+        let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 128, height: 128)
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
+        return generator
     }
 
-    private func luma(frame: Int) async throws -> [UInt8] {
-        let t = CMTime(value: Int64(frame), timescale: Int32(fps))
-        let image = try await generator.image(at: t).image
+    // One image at a time decodes again from the previous keyframe for every
+    // frame. One request for all of them, in order, decodes that stretch once.
+    private func lumas(frames: Set<Int>) async throws -> [Int: [UInt8]] {
+        let generator = frameGenerator()
+        let frames = frames.sorted()
+        let times = frames.map { CMTime(value: Int64($0), timescale: Int32(fps)) }
+        var result = [Int: [UInt8]]()
+        for await reply in generator.images(for: times) {
+            guard case .success(let time, let image, _) = reply else { continue }
+            result[Int((time.seconds*Double(fps)).rounded())] = try luma(image)
+        }
+        // A batch can fail on a frame held for long, as in a movie with a
+        // variable frame rate. Asking for it alone works, or gives the error.
+        for (frame, time) in zip(frames, times) where result[frame] == nil {
+            result[frame] = try luma(try await generator.image(at: time).image)
+        }
+        return result
+    }
+
+    private func luma(_ image: CGImage) throws -> [UInt8] {
         let w = image.width
         let h = image.height
         var pixels = [UInt8](repeating: 0, count: w*h)
@@ -124,28 +141,44 @@ struct CutMatcher {
         return Double(sum)/(255*Double(first.count))
     }
 
+    private func bestShift(start: Int, end: Int, radius: Int) async throws -> (shift: Int, score: Double) {
+        let offsets = -radius...radius
+        let images = try await lumas(frames: Set(offsets.flatMap { [start + $0 - 1, end + $0] }))
+        var best = Double.infinity
+        var shift = 0
+        for offset in offsets {
+            guard let left = images[start + offset - 1], let right = images[end + offset]
+            else { throw Failure("Could not compare frames") }
+            let score = Self.difference(left, right)
+            if score < best || (score == best && abs(offset) < abs(shift)) {
+                best = score
+                shift = offset
+            }
+        }
+        return (shift, best)
+    }
+
     func matched(_ candidates: [Pause], retain: Double) async throws -> [Pause] {
         let rate = Double(fps)
         let radius = Int(min(0.10, retain/8)*rate)
-        var removed = 0.0
-        var edits = [Pause]()
-        for pause in candidates {
-            let start = Int((pause.cutStart*rate).rounded())
-            let end = Int((pause.cutEnd*rate).rounded())
-            var best = Double.infinity
-            var shift = 0
-            for offset in -radius...radius {
-                let left = try await luma(frame: start + offset - 1)
-                let right = try await luma(frame: end + offset)
-                let score = Self.difference(left, right)
-                if score < best || (score == best && abs(offset) < abs(shift)) {
-                    best = score
-                    shift = offset
+        let cuts = candidates.map { (start: Int(($0.cutStart*rate).rounded()), end: Int(($0.cutEnd*rate).rounded())) }
+        let matches = try await withThrowingTaskGroup(of: (Int, (shift: Int, score: Double)).self) { group in
+            var matches = [(shift: Int, score: Double)](repeating: (0, .infinity), count: cuts.count)
+            for (i, cut) in cuts.enumerated() {
+                // More at a time only queue up at the hardware decoder.
+                if i >= 3, let (done, match) = try await group.next() { matches[done] = match }
+                group.addTask {
+                    (i, try await bestShift(start: cut.start, end: cut.end, radius: radius))
                 }
             }
-            guard best <= 0.10 else { continue }
-            let a = Double(start+shift)/rate
-            let b = Double(end+shift)/rate
+            for try await (done, match) in group { matches[done] = match }
+            return matches
+        }
+        var removed = 0.0
+        var edits = [Pause]()
+        for (i, pause) in candidates.enumerated() where matches[i].score <= 0.10 {
+            let a = Double(cuts[i].start + matches[i].shift)/rate
+            let b = Double(cuts[i].end + matches[i].shift)/rate
             edits.append(Pause(start: pause.start, end: pause.end, cutStart: a, cutEnd: b, outputTime: a-removed))
             removed += b-a
         }

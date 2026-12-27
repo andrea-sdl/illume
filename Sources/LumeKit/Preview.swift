@@ -92,6 +92,11 @@ public struct Preview {
         let item = AVPlayerItem(asset: timeline.asset)
         item.videoComposition = timeline.composition
         item.audioMix = timeline.mix
+        // Playback cannot wait for a picture to decode, so get them ready without delaying the player.
+        let pictures = timeline.pictures
+        Task.detached(priority: .userInitiated) {
+            for picture in pictures { _ = picture.image }
+        }
         return item
     }
 
@@ -109,17 +114,41 @@ public struct Preview {
                        emit: (Double, Data) throws -> Void) async throws {
         try require((1...300).contains(count) && start >= 0 && step > 0 && step.isFinite &&
                     start + Double(count - 1) * step < duration, "Invalid preview range")
-        let generator = frameGenerator(maximum: 1280)
-        for index in 0..<count {
+        let times = (0..<count).map { CMTime(seconds: start + Double($0) * step, preferredTimescale: 60000) }
+        func write(_ image: CGImage, at time: CMTime) throws {
+            try emit(time.seconds, jpeg(image))
+        }
+        var generator = frameGenerator(maximum: 1280)
+        func sample(_ time: CMTime) async throws -> CGImage {
             try Task.checkCancellation()
-            let time = CMTime(seconds: start + Double(index) * step, preferredTimescale: 60000)
             let (image, actual) = try await generator.image(at: time)
-            try autoreleasepool {
-                let bitmap = NSBitmapImageRep(cgImage: image)
-                guard let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.88])
-                else { throw Failure("Could not encode preview frame") }
-                try emit(actual.seconds, data)
+            try autoreleasepool { try write(image, at: actual) }
+            return image
+        }
+        let first = try await sample(times[0])
+        var reader: FrameReader?
+        // A few frames, or frames further apart, can be as fast to find one by one.
+        if count > 3 && step <= 0.25 {
+            // Let go of the decoded frames of the first generator before the reader needs its own.
+            generator = frameGenerator(maximum: 1280)
+            reader = try? await FrameReader(timeline, at: times, like: first)
+        }
+        defer { reader?.cancel() }
+        for time in times.dropFirst() {
+            try Task.checkCancellation()
+            let written = try autoreleasepool {
+                guard let image = reader?.image(at: time) else { return false }
+                try write(image, at: time)
+                return true
             }
+            if !written { _ = try await sample(time) }
         }
     }
+}
+
+func jpeg(_ image: CGImage) throws -> Data {
+    let bitmap = NSBitmapImageRep(cgImage: image)
+    guard let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.88])
+    else { throw Failure("Could not encode preview frame") }
+    return data
 }

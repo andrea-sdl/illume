@@ -1,6 +1,8 @@
 import AVFoundation
 import AppKit
 import CoreImage
+import ImageIO
+import UniformTypeIdentifiers
 
 /// Movies Illume makes for itself. Unused ones are deleted after 30 days.
 private func mediaCache() throws -> URL {
@@ -79,10 +81,39 @@ func blankMovie() async throws -> AVURLAsset {
     return AVURLAsset(url: movie, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
 }
 
-func loadPicture(_ name: String, root: URL) throws -> CIImage {
-    guard let picture = CIImage(contentsOf: root.appendingPathComponent(name), options: [.applyOrientationProperty: true])
-    else { throw Failure("Cannot read picture \(name)") }
-    return picture.movedToOrigin()
+/// A picture named in a recipe. Core Image decodes a whole PNG as soon as it opens one, which takes
+/// about 0.1 seconds for a 4K screenshot, so a PNG waits until a frame shows it.
+final class Picture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var source: CGImageSource?
+    private var loaded: CIImage?
+    /// Whether the picture takes memory yet.
+    var isLoaded: Bool { lock.withLock { loaded != nil } }
+
+    init(_ name: String, root: URL) throws {
+        let file = root.appendingPathComponent(name)
+        // Read the bytes now. A source made from a URL maps the file, which breaks if its volume disconnects.
+        if let opened = CGImageSourceCreateWithURL(file as CFURL, nil), CGImageSourceGetType(opened) == UTType.png.identifier as CFString,
+           let bytes = try? Data(contentsOf: file), let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+           CGImageSourceCreateImageAtIndex(source, 0, nil) != nil {
+            self.source = source
+            return
+        }
+        guard let picture = CIImage(contentsOf: file, options: [.applyOrientationProperty: true])
+        else { throw Failure("Cannot read picture \(name)") }
+        loaded = picture.movedToOrigin()
+    }
+
+    /// AVFoundation may draw frames concurrently, so only the first one decodes.
+    var image: CIImage {
+        lock.withLock {
+            if let source {
+                loaded = CIImage(cgImageSource: source, index: 0, options: [.applyOrientationProperty: true]).movedToOrigin()
+                self.source = nil
+            }
+            return loaded ?? CIImage.empty()
+        }
+    }
 }
 
 /// Adds part of a track at its new speed, then keeps the last frame for `hold` seconds.
@@ -212,7 +243,7 @@ extension CIImage {
 struct Segment {
     enum Content {
         case movie(CGAffineTransform, ToneMapper?)
-        case picture(CIImage)
+        case picture(Picture)
         case blank
     }
     let content: Content
@@ -222,6 +253,10 @@ struct Segment {
     var isStill: Bool {
         if case .movie = content { return false }
         return true
+    }
+    var picture: Picture? {
+        if case .picture(let picture) = content { return picture }
+        return nil
     }
 }
 extension [Segment] {

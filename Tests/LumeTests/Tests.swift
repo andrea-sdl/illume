@@ -49,6 +49,58 @@ final class Tests: XCTestCase {
         XCTAssertThrowsError(try Cube(cube+"1 1 1"))
         XCTAssertThrowsError(try Cube("LUT_3D_SIZE 2\n0 1 0"))
     }
+
+    func testCubeAcceptsEveryLayout() throws {
+        let row = "0.25 0.5 1\n"
+        let expected = try Cube("LUT_3D_SIZE 2\n" + String(repeating: row, count: 8)).data
+        XCTAssertEqual(expected.withUnsafeBytes { Array($0.bindMemory(to: Float.self).prefix(4)) }, [0.25, 0.5, 1, 1])
+        let rows = ["0.25 0.5 1\r\n", "0.25 0.5 1\r", "\t2.5e-1\t5E-01  1.000000 \t\r\n", "+0.25 .5 1. # note\n", "0x1p-2 0.5 1\n\n",
+                    "0.25\u{a0}0.5\u{2003}1\u{2028}", "0.25 0.5 1 # caf\u{e9}\n", "0.25000000000000000000 0.5 1e0\n"]
+        let header = "TITLE \"Caf\u{e9}\"\r\n# comment\r\n\r\n\tLUT_3D_SIZE 2 \r\nDOMAIN_MIN 0.0 0.0 0.0\r\nDOMAIN_MAX 1.0 1.0 1.0\r\n"
+        for row in rows {
+            let cube = header + String(repeating: row, count: 7)
+            XCTAssertEqual(try Cube(cube + row).data, expected, row.debugDescription)
+            XCTAssertEqual(try Cube(cube + "0.25 0.5 1").data, expected, "No final newline")
+        }
+    }
+
+    func testCubeErrors() {
+        let start = "LUT_3D_SIZE 2\n", row = "0 1 0\n"
+        let rows = String(repeating: row, count: 7)
+        let cases = ["": "Incomplete LUT", start + rows: "Incomplete LUT", row + start: "Invalid LUT row",
+                     start + rows + row + row: "Invalid LUT row", start + "0 1\n": "Invalid LUT row",
+                     start + "0 1 0 1\n": "Invalid LUT row", start + "0 1\n0\n": "Invalid LUT row",
+                     start + "0 nan 0\n": "Invalid LUT value", start + "0 1e39 0\n": "Invalid LUT value",
+                     start + "0 1,5 0\n": "Invalid LUT value", start + "0 1e 0\n": "Invalid LUT value",
+                     "\u{feff}" + start: "Invalid LUT row", "LUT_3D_SIZE 66\n": "Invalid LUT size",
+                     start + start: "Invalid LUT size", "DOMAIN_MAX 2 2 2\n": "Unsupported LUT domain"]
+        for (cube, message) in cases {
+            XCTAssertThrowsError(try Cube(cube), cube.debugDescription) { XCTAssertEqual("\($0)", message, cube.debugDescription) }
+        }
+    }
+
+    func testPlainCubeRowsMatchFloat() throws {
+        // Halfway between two floats, next to it, and beyond what exact arithmetic can promise.
+        var numbers = ["0", "-0.0", "1", "0.1", "+0.3", "16777217", "16777219", "0.50000002980232", "0.500000089406967",
+                       "0.500000029802322387695312", "0.12345678901234567", "1e22", "1e-22", "1e-40", "3.4028235e38", "9007199254740993"]
+        for index in 0..<2000 {
+            let value = Double(index * 7919 % 2000) / 1999
+            let row = [String(format: "%.6f", value), String(format: "%.10f", value), String(format: "%.6e", value / 1000)]
+            var text = row.joined(separator: " ") + "\r\n"
+            let color = text.withUTF8 { bytes in
+                var reader = CubeRow(bytes: bytes)
+                return reader.color()
+            }
+            XCTAssertNotNil(color, "Reads \(text) without the slow rules")
+            numbers += row
+        }
+        for number in numbers {
+            let cube = try Cube("LUT_3D_SIZE 2\n" + String(repeating: "\(number) 0 0\n", count: 8))
+            let first = cube.data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+            XCTAssertEqual(first, try XCTUnwrap(Float(number)).bitPattern, number)
+        }
+    }
+
     func testRecipes() throws {
         let root = URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let styles: [String:Look] = try LumeKit.load(root.appendingPathComponent("styles.json"))

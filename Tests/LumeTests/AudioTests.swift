@@ -99,6 +99,65 @@ final class AudioTests: XCTestCase {
         XCTAssertEqual(CutMatcher.difference([], [255]), 1)
     }
 
+    /// Every cut has one shift where both sides look the same, except the last.
+    /// The movie holds one frame for half a second, as screen recordings do.
+    func testCutsMoveToTheMatchingFrames() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let shifts = [2, -2, 0, 1, -1]
+        var levels = [UInt8](repeating: 0, count: 260)
+        var candidates = [Pause]()
+        for cut in 0...shifts.count {
+            let start = 20 + cut*40
+            let end = start + 10
+            for offset in -2...2 {
+                levels[start + offset - 1] = UInt8(60 + 10*offset)
+                levels[end + offset] = UInt8(200 + 10*offset)
+            }
+            if cut < shifts.count { levels[end + shifts[cut]] = levels[start + shifts[cut] - 1] }
+            candidates.append(Pause(start: 0, end: 0, cutStart: Double(start)/30, cutEnd: Double(end)/30, outputTime: 0))
+        }
+        let held = 111..<126 // The third cut ends on frame 110.
+        try await grayMovie(url, levels: levels, without: held)
+
+        let edits = try await CutMatcher(asset: AVURLAsset(url: url), fps: 30).matched(candidates, retain: 0.66)
+
+        XCTAssertEqual(edits.count, shifts.count)
+        for (cut, edit) in edits.enumerated() {
+            let start = 20 + cut*40 + shifts[cut]
+            XCTAssertEqual(edit.cutStart, Double(start)/30)
+            XCTAssertEqual(edit.cutEnd, Double(start + 10)/30)
+            XCTAssertEqual(edit.outputTime, Double(start - cut*10)/30, accuracy: 1e-9)
+        }
+    }
+
+    private func grayMovie(_ url: URL, levels: [UInt8], without missing: Range<Int>) async throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 180
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: 320, kCVPixelBufferHeightKey as String: 180
+        ])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        for (frame, level) in levels.enumerated() where !missing.contains(frame) {
+            while !input.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 1_000_000) }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &buffer)
+            let pixels = try XCTUnwrap(buffer)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            memset(CVPixelBufferGetBaseAddress(pixels), Int32(level), CVPixelBufferGetDataSize(pixels))
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: Int64(frame), timescale: 30)))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+    }
+
     func testIsolationRejectsInvalidStrengthAndExistingOutput() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

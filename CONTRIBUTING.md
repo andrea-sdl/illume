@@ -8,6 +8,23 @@ Keep changes focused. Add tests for behavior and document recipe changes.
 Use synthetic or redistributable fixtures. Never submit private video,
 transcripts, local paths, credentials or proprietary LUTs.
 
+## While you work
+
+Use debug builds between edits. They recompile only what changed, while a release
+build recompiles a whole module each time.
+
+```sh
+swift build                          # then run .build/debug/illume
+swift test --filter TimelineTests    # the tests for the code you changed
+```
+
+Avoid switching between `swift test -c release` and `swift build -c release` by hand.
+They use different compiler flags in the same folder, so each one rebuilds everything
+the other built. When the change is finished, run `./check.sh`, which tests the release
+build. Use the release build to measure speed too: motion analysis is slower in debug.
+
+## Hardware checks
+
 For the hardware suite, install FFmpeg with ffprobe and use a Mac with Metal
 and supported motion APIs. FFmpeg is an independent test and comparison tool.
 
