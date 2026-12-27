@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import VideoToolbox
 import XCTest
 @testable import LumeKit
 
@@ -644,6 +645,69 @@ final class TimelineTests: XCTestCase {
         let missing = try recipe(#""clips":[\#(cuts.joined(separator: ",")),{"file":"gone.mov"}]"#)
         let report = try await check(missing)
         XCTAssertEqual(report.errors.map(\.message), ["Cannot read gone.mov"])
+    }
+
+    /// The compressed pictures of a movie in stored order.
+    private func samples(_ file: URL) async throws -> (codec: FourCharCode, pictures: [Data]) {
+        let asset = AVURLAsset(url: file)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let track = try XCTUnwrap(tracks.first)
+        let formats = try await track.load(.formatDescriptions)
+        XCTAssertEqual(formats.count, 1)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        var pictures = [Data]()
+        while let sample = output.copyNextSampleBuffer() {
+            if let block = CMSampleBufferGetDataBuffer(sample) { pictures.append(try block.dataBytes()) }
+        }
+        return (CMFormatDescriptionGetMediaSubType(try XCTUnwrap(formats.first)), pictures)
+    }
+
+    func testWholeHEVCFilesJoinWithoutEncoding() async throws {
+        // Longer than one group of pictures, so later groups may lean on earlier ones.
+        try await movie("a.mov", width: 320, height: 180, frames: 90, codec: .hevc) { frame, right in right ? blue : [UInt8(frame * 2), 0, 0] }
+        try await movie("b.mov", width: 320, height: 180, frames: 45, codec: .hevc) { frame, right in right ? red : [0, UInt8(frame * 4), 0] }
+        func joinRecipe(_ clips: String) throws -> URL {
+            let file = root.appendingPathComponent(UUID().uuidString + ".json")
+            try Data(#"{"mode":"copy","clips":[\#(clips)]}"#.utf8).write(to: file)
+            return file
+        }
+        func join(_ clips: String) async throws -> URL {
+            let output = root.appendingPathComponent(UUID().uuidString + ".mov")
+            _ = try await export(joinRecipe(clips), to: output)
+            return output
+        }
+        let a = try await samples(root.appendingPathComponent("a.mov")).pictures
+        let b = try await samples(root.appendingPathComponent("b.mov")).pictures
+        let whole = #"{"file":"a.mov"},{"file":"b.mov"},{"file":"a.mov"}"#
+        let copied = try await samples(join(whole))
+        XCTAssertEqual(copied.codec, kCMVideoCodecType_HEVC)
+        XCTAssertEqual(copied.pictures, a + b + a)
+        try await expect(colors(joinRecipe(whole), at: 2.99, [(0.75, 0.5)]), [blue], "The last frame of the first clip")
+        try await expect(colors(joinRecipe(whole), at: 3.01, [(0.75, 0.5)]), [red], "The first frame of the second clip")
+
+        // A cut needs pictures outside it, so it is encoded again.
+        let cuts = [#"{"file":"a.mov","start":0.5},{"file":"b.mov"}"#, #"{"file":"a.mov","end":2},{"file":"b.mov"}"#,
+                    #"{"file":"a.mov"},{"file":"b.mov","end":1}"#]
+        for clips in cuts {
+            let codec = try await samples(join(clips)).codec
+            XCTAssertEqual(codec, kCMVideoCodecType_H264, clips)
+        }
+
+        // This file is whole, but it still holds the pictures that a cut left out.
+        let source = AVURLAsset(url: root.appendingPathComponent("a.mov"))
+        let trimmer = try XCTUnwrap(AVAssetExportSession(asset: source, presetName: AVAssetExportPresetPassthrough))
+        trimmer.timeRange = CMTimeRange(start: CMTime(value: 1, timescale: 2), duration: CMTime(value: 2, timescale: 1))
+        trimmer.outputURL = root.appendingPathComponent("trimmed.mov")
+        trimmer.outputFileType = .mov
+        await trimmer.export()
+        XCTAssertEqual(trimmer.status, .completed)
+        for clips in [#"{"file":"trimmed.mov"},{"file":"b.mov"}"#, #"{"file":"b.mov"},{"file":"trimmed.mov"}"#] {
+            let codec = try await samples(join(clips)).codec
+            XCTAssertEqual(codec, kCMVideoCodecType_H264, clips)
+        }
     }
 
     func testReplacedMovieIsReadAgain() async throws {

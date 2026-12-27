@@ -140,8 +140,9 @@ anche i fotogrammi vicini.
 Il compositore Metal conserva i valori HLG e PQ in buffer a 10 bit.
 Il rendering usa una cadenza fissa. Specifica `fps` per forzarla.
 Per tagli precisi usa la modalità di rendering della sorgente.
-Per montaggi HEVC con più clip, anche in modalità `copy`, Illume avvisa
-e ricodifica per evitare riferimenti a immagini esterne al taglio.
+In modalità `copy` Illume unisce file HEVC interi senza ricodificarli, se hanno
+lo stesso formato e si possono copiare senza rischi. Negli altri montaggi HEVC
+avvisa e ricodifica, per evitare riferimenti a immagini esterne al taglio.
 Una sola clip in modalità `copy` conserva la traccia originale.
 
 ## SDR e video verticali
