@@ -62,29 +62,18 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil,
     let tmp = output.deletingLastPathComponent().appendingPathComponent(UUID().uuidString+"."+ext)
     defer { try? fm.removeItem(at:tmp) }
     if let remux = timeline.remuxVideo {
-        try await remuxVideo(asset, remux: remux, mix: mix, duration: cursor, to: tmp,
-                             optimizeForNetworkUse: ext == "mp4")
+        try await remuxVideo(timeline, remux, to: tmp)
     } else if let composition, rendered.convertSDR == true || rendered.mode == .sdr2020 {
         try await writeMain10(asset, composition: composition, mix: mix, pq: rendered.mode == .pq, to: tmp)
         if rendered.mode == .sdr2020 { try Rec2020.finish(tmp) }
     } else {
-        guard let session = AVAssetExportSession(asset:asset,presetName:preset) else { throw Failure("Unsupported preset") }
-        session.videoComposition = composition
-        // In one pass the encoder tints a flat, dark background at the start. Two passes take
-        // about twice as long, so footage keeps one.
-        session.canPerformMultiplePassesOverSourceMediaData = timeline.segments.first?.isStill == true
-        session.audioMix = mix
-        session.outputURL = tmp
-        session.outputFileType = [ "m4a": .m4a, "mp4": .mp4 ][ext] ?? .mov
-        // Lets a browser start playing an MP4 before it has the whole file.
-        session.shouldOptimizeForNetworkUse = ext == "mp4"
-        await withTaskCancellationHandler {
-            await session.export()
-        } onCancel: {
-            session.cancelExport()
+        try await encode(asset, preset: preset, to: tmp) { session in
+            session.videoComposition = composition
+            // In one pass the encoder tints a flat, dark background at the start. Two passes take
+            // about twice as long, so footage keeps one.
+            session.canPerformMultiplePassesOverSourceMediaData = timeline.segments.first?.isStill == true
+            session.audioMix = mix
         }
-        if let error = session.error { throw error }
-        try require(session.status == .completed,"Export interrupted")
     }
     let result = AVURLAsset(url:tmp)
     let seconds = try await result.load(.duration).seconds
@@ -109,6 +98,23 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil,
     try Task.checkCancellation()
     try fm.moveItem(at:tmp,to:output)
     return seconds
+}
+
+func encode(_ asset: AVAsset, preset: String, to file: URL, configure: (AVAssetExportSession) -> Void = { _ in }) async throws {
+    guard let session = AVAssetExportSession(asset:asset,presetName:preset) else { throw Failure("Unsupported preset") }
+    configure(session)
+    let ext = file.pathExtension.lowercased()
+    session.outputURL = file
+    session.outputFileType = [ "m4a": .m4a, "mp4": .mp4 ][ext] ?? .mov
+    // Lets a browser start playing an MP4 before it has the whole file.
+    session.shouldOptimizeForNetworkUse = ext == "mp4"
+    await withTaskCancellationHandler {
+        await session.export()
+    } onCancel: {
+        session.cancelExport()
+    }
+    if let error = session.error { throw error }
+    try require(session.status == .completed,"Export interrupted")
 }
 
 /// Whether HEVC clips play the same everywhere when their samples are joined as they are.
@@ -227,165 +233,35 @@ private func remuxableVideo(_ spec: Recipe, originalMode: Mode, library: MediaLi
     return first.map { RemuxVideo(format: $0.format, transform: $0.transform) }
 }
 
-/// Holds AVAssetReader/AVAssetWriter state strictly confined to a single serial queue.
-private final class RemuxSession: @unchecked Sendable {
-    let reader: AVAssetReader
-    let writer: AVAssetWriter
-    let pairs: [(AVAssetReaderOutput, AVAssetWriterInput)]
-    var remaining: Int
-    var failed: Error?
-    var finished = false
-    var continuation: CheckedContinuation<Void, Error>?
+/// Copies the compressed pictures and encodes the sound as the timeline's preset does, so its
+/// channels, sample rate and quality do not depend on whether the pictures were copied.
+private func remuxVideo(_ timeline: Timeline, _ remux: RemuxVideo, to file: URL) async throws {
+    guard let joined = timeline.asset.mutableCopy() as? AVMutableComposition,
+          let sound = timeline.asset.mutableCopy() as? AVMutableComposition,
+          let video = joined.tracks(withMediaType: .video).first else { throw Failure("Missing video track") }
+    joined.tracks(withMediaType: .audio).forEach(joined.removeTrack)
+    sound.tracks(withMediaType: .video).forEach(sound.removeTrack)
+    let pictures = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: remux.format)
+    pictures.transform = remux.transform
+    var streams: [(AVAssetReaderOutput, AVAssetWriterInput)] = [(AVAssetReaderTrackOutput(track: video, outputSettings: nil), pictures)]
 
-    init(reader: AVAssetReader, writer: AVAssetWriter, pairs: [(AVAssetReaderOutput, AVAssetWriterInput)]) {
-        self.reader = reader
-        self.writer = writer
-        self.pairs = pairs
-        self.remaining = pairs.count
+    let encoded = file.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".mov")
+    defer { try? FileManager.default.removeItem(at: encoded) }
+    if !sound.tracks.isEmpty {
+        try await encode(sound, preset: timeline.preset, to: encoded) { $0.audioMix = timeline.mix }
+        let movie = AVURLAsset(url: encoded, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        guard let source = try await movie.loadTracks(withMediaType: .audio).first,
+              let audio = joined.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { throw Failure("Lost audio") }
+        let (range, formats) = try await source.load(.timeRange, .formatDescriptions)
+        try audio.insertTimeRange(range, of: source, at: range.start)
+        streams.append((AVAssetReaderTrackOutput(track: audio, outputSettings: nil),
+                        AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: formats.first)))
     }
-
-    func finish(error: Error?) {
-        guard !finished else { return }
-        finished = true
-        failed = error
-        if error != nil {
-            reader.cancelReading()
-            writer.cancelWriting()
-        }
-        if let continuation {
-            self.continuation = nil
-            if let error {
-                continuation.resume(throwing: error)
-            } else {
-                continuation.resume()
-            }
-        }
-    }
-
-    func start(on queue: DispatchQueue, continuation: CheckedContinuation<Void, Error>) {
-        if finished {
-            if let failed { continuation.resume(throwing: failed) }
-            else { continuation.resume() }
-            return
-        }
-        self.continuation = continuation
-        for index in pairs.indices {
-            let target = pairs[index].1
-            target.requestMediaDataWhenReady(on: queue) { [self] in
-                self.pump(index: index)
-            }
-        }
-    }
-
-    private func pump(index: Int) {
-        if finished { return }
-        guard writer.status == .writing else {
-            finish(error: writer.error ?? Failure("Encoder stopped"))
-            return
-        }
-        let (source, target) = pairs[index]
-        while target.isReadyForMoreMediaData {
-            if finished { return }
-            var done = false
-            var failure: Error?
-            autoreleasepool {
-                guard let sample = source.copyNextSampleBuffer() else {
-                    if let error = reader.error {
-                        failure = error
-                    } else {
-                        done = true
-                    }
-                    return
-                }
-                if CMSampleBufferGetNumSamples(sample) == 0 { return }
-                if !target.append(sample) {
-                    failure = writer.error ?? Failure("Cannot write remuxed sample")
-                }
-            }
-            if let failure {
-                finish(error: failure)
-                return
-            }
-            if done {
-                target.markAsFinished()
-                remaining -= 1
-                if remaining == 0 { finish(error: nil) }
-                return
-            }
-        }
-    }
-}
-
-/// Remuxes compressed video samples directly while mixing and AAC-encoding audio tracks.
-private func remuxVideo(_ asset: AVComposition, remux: RemuxVideo, mix: AVAudioMix?,
-                        duration: CMTime, to url: URL, optimizeForNetworkUse: Bool) async throws {
-    guard let videoTrack = asset.tracks(withMediaType: .video).first else {
-        throw Failure("Missing video track")
-    }
-    let reader = try AVAssetReader(asset: asset)
-    let fileType: AVFileType = url.pathExtension.lowercased() == "mp4" ? .mp4 : .mov
-    let writer = try AVAssetWriter(outputURL: url, fileType: fileType)
-    writer.shouldOptimizeForNetworkUse = optimizeForNetworkUse
-
-    let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: nil)
-    videoOutput.alwaysCopiesSampleData = false
-    let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: remux.format)
-    videoInput.transform = remux.transform
-    var pairs: [(AVAssetReaderOutput, AVAssetWriterInput)] = [(videoOutput, videoInput)]
-
-    let audioTracks = asset.tracks(withMediaType: .audio)
-    if !audioTracks.isEmpty {
-        let audioOutput = AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: 48000,
-            AVNumberOfChannelsKey: 2
-        ])
-        audioOutput.audioMix = mix
-        audioOutput.alwaysCopiesSampleData = false
-        let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVNumberOfChannelsKey: 2,
-            AVSampleRateKey: 48000,
-            // About what the export presets write.
-            AVEncoderBitRateKey: 256000
-        ])
-        pairs.append((audioOutput, audioInput))
-    }
-
-    for (source, target) in pairs {
-        guard reader.canAdd(source), writer.canAdd(target) else { throw Failure("Unsupported remux configuration") }
-        reader.add(source)
-        writer.add(target)
-    }
-    guard writer.startWriting() else { throw writer.error ?? Failure("Cannot initialize writer") }
-    writer.startSession(atSourceTime: .zero)
-    guard reader.startReading() else {
-        writer.cancelWriting()
-        throw reader.error ?? Failure("Cannot read composition")
-    }
-
-    let queue = DispatchQueue(label: "illume.remux")
-    let session = RemuxSession(reader: reader, writer: writer, pairs: pairs)
-    try await withTaskCancellationHandler {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            queue.async {
-                session.start(on: queue, continuation: continuation)
-            }
-        }
-    } onCancel: {
-        queue.async {
-            session.finish(error: CancellationError())
-        }
-    }
-
-    guard reader.status == .completed else {
-        reader.cancelReading()
-        writer.cancelWriting()
-        throw reader.error ?? Failure("Incomplete read")
-    }
-    writer.endSession(atSourceTime: duration)
-    await writer.finishWriting()
-    guard writer.status == .completed else { throw writer.error ?? Failure("Incomplete write") }
+    let isMP4 = file.pathExtension.lowercased() == "mp4"
+    let writer = try AVAssetWriter(outputURL: file, fileType: isMP4 ? .mp4 : .mov)
+    writer.shouldOptimizeForNetworkUse = isMP4
+    try await transcode(streams, from: AVAssetReader(asset: joined), to: writer, duration: timeline.duration)
 }
 
 struct Timeline {

@@ -88,15 +88,19 @@ final class TimelineTests: XCTestCase {
         try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: root.appendingPathComponent(name))
     }
 
-    private func tone(_ name: String, seconds: Double, amplitude: Double, from start: Double = 0,
-                      settings: [String: Any]? = nil) throws {
-        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
-        let count = Int(seconds * 48000)
+    private func tone(_ name: String, seconds: Double, amplitude: Double, from start: Double = 0, rate: Double = 48000,
+                      layout: AudioChannelLayoutTag = kAudioChannelLayoutTag_Stereo, settings: [String: Any]? = nil) throws {
+        let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: layout))
+        let format = AVAudioFormat(standardFormatWithSampleRate: rate, channelLayout: layout)
+        let count = Int(seconds * rate)
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)))
         buffer.frameLength = AVAudioFrameCount(count)
-        for channel in 0..<2 {
+        for channel in 0..<Int(format.channelCount) {
+            // After the first two, every channel is quieter, so a changed order is noticed.
+            let level = amplitude / Double(max(1, channel))
             for frame in 0..<count {
-                buffer.floatChannelData?[channel][frame] = Double(frame) < start * 48000 ? 0 : Float(amplitude * sin(2 * .pi * 997 * Double(frame) / 48000))
+                let time = Double(frame) / rate
+                buffer.floatChannelData?[channel][frame] = time < start ? 0 : Float(level * sin(2 * .pi * 997 * time))
             }
         }
         try AVAudioFile(forWriting: root.appendingPathComponent(name), settings: settings ?? format.settings).write(from: buffer)
@@ -1789,6 +1793,65 @@ final class TimelineTests: XCTestCase {
         let pretrimSpec = try loadRecipe(pretrimRecipeURL)
         let pretrimTimeline = try await prepare(pretrimSpec, root: root, scope: nil, graphics: .denied, allowVideoRemux: true)
         XCTAssertNil(pretrimTimeline.remuxVideo, "Pre-trimmed file with edit list must fall back to re-encoding")
+    }
+
+    func testSoundOfCopiedVideoMatchesEncodedVideo() async throws {
+        func sound(_ name: String) async throws -> (rate: Double, channels: UInt32, layout: Data, samples: Data) {
+            let asset = AVURLAsset(url: root.appendingPathComponent(name))
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
+            let track = try XCTUnwrap(tracks.first)
+            let formats = try await track.load(.formatDescriptions)
+            let format = try XCTUnwrap(formats.first)
+            let description = try XCTUnwrap(format.audioStreamBasicDescription)
+            var size = 0
+            let layout = CMAudioFormatDescriptionGetChannelLayout(format, sizeOut: &size)
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: [AVFormatIDKey: kAudioFormatLinearPCM])
+            reader.add(output)
+            XCTAssertTrue(reader.startReading())
+            var samples = Data()
+            while let sample = output.copyNextSampleBuffer() {
+                if let block = CMSampleBufferGetDataBuffer(sample) { samples.append(try block.dataBytes()) }
+            }
+            return (description.mSampleRate, description.mChannelsPerFrame, layout.map { Data(bytes: $0, count: size) } ?? Data(), samples)
+        }
+        try await encodedMovie("picture.mov", width: 320, height: 180, frames: 60) { frame, _ in [UInt8(frame * 4), 80, 80] }
+        try tone("music.wav", seconds: 2, amplitude: 0.1)
+        let cases: [(String, Double, AudioChannelLayoutTag, UInt32, Double)] = [
+            ("surround", 48000, kAudioChannelLayoutTag_MPEG_5_1_A, 6, 2),
+            ("mono", 44100, kAudioChannelLayoutTag_Mono, 1, 2),
+            ("stereo", 44100, kAudioChannelLayoutTag_Stereo, 2, 2),
+            ("short", 44100, kAudioChannelLayoutTag_Stereo, 2, 1.5)
+        ]
+        for (name, rate, layout, channels, seconds) in cases {
+            try tone(name + ".caf", seconds: seconds, amplitude: 0.2, rate: rate, layout: layout)
+            try await mux(video: "picture.mov", audio: name + ".caf", to: name + ".mov")
+            var edits = [(#""audio":{"volume":0.8}"#, rate)]
+            if name == "surround" {
+                edits.append((#""audioTracks":[{"file":"music.wav","end":2,"audio":{"volume":0.5}}]"#, 48000))
+            }
+            for (index, (edit, outputRate)) in edits.enumerated() {
+                // Setting the frame rate encodes the pictures.
+                for (output, fps) in [("copied", ""), ("encoded", #""fps":30,"#)] {
+                    let file = root.appendingPathComponent(output + ".json")
+                    try Data(#"{"mode":"sdr",\#(fps)"clips":[{"file":"\#(name).mov"}],\#(edit)}"#.utf8).write(to: file)
+                    let timeline = try await prepare(loadRecipe(file), root: root, scope: nil, graphics: .denied, allowVideoRemux: true)
+                    XCTAssertEqual(timeline.remuxVideo != nil, output == "copied")
+                    _ = try await export(file, to: root.appendingPathComponent("\(name)\(index)-\(output).mov"))
+                }
+                let copied = try await sound("\(name)\(index)-copied.mov")
+                let encoded = try await sound("\(name)\(index)-encoded.mov")
+                XCTAssertEqual(copied.rate, outputRate, name)
+                XCTAssertEqual(copied.channels, channels, name)
+                XCTAssertEqual(copied.rate, encoded.rate, name)
+                XCTAssertEqual(copied.channels, encoded.channels, name)
+                XCTAssertEqual(copied.layout, encoded.layout, name)
+                XCTAssertFalse(copied.samples.isEmpty, name)
+                XCTAssertTrue(copied.samples == encoded.samples, "\(name): the sound differs")
+            }
+        }
+        let left = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { UUID(uuidString: String($0.prefix(36))) != nil }
+        XCTAssertEqual(left, [], "The temporary sound must be removed")
     }
 
     func testVisualEditsBypassVideoRemux() async throws {
