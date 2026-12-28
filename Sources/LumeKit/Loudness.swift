@@ -2,6 +2,7 @@ import Accelerate
 import AVFoundation
 import CoreAudio
 import CoreMedia
+import Foundation
 
 /// Loudness of a stereo mix, measured as ITU-R BS.1770 describes.
 public struct Loudness: Encodable, Sendable {
@@ -28,14 +29,18 @@ public func measureLoudness(_ path: URL, scope: MediaScope? = nil, graphics acce
         try access.check(recipe)
         let root = path.deletingLastPathComponent()
         try scope?.validate(recipe, at: root)
-        let timeline = try await prepare(recipe, root: root, scope: scope, graphics: access)
+        let timeline = try await prepare(recipe, root: root, scope: scope, graphics: access, audioOnly: true)
         asset = timeline.asset
         mix = timeline.mix
     } else {
         asset = AVURLAsset(url: path)
     }
+    return try await measureLoudness(asset: asset, mix: mix, name: path.lastPathComponent)
+}
+
+func measureLoudness(asset: AVAsset, mix: AVAudioMix?, name: String) async throws -> Loudness {
     let tracks = try await asset.loadTracks(withMediaType: .audio)
-    try require(!tracks.isEmpty, "No audio in \(path.lastPathComponent)")
+    try require(!tracks.isEmpty, "No audio in \(name)")
     let channels = 2
     let audioSettings: [String: Any] = [
         AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000, AVNumberOfChannelsKey: channels,

@@ -1,8 +1,11 @@
+import AppKit
 import AVFoundation
 import CoreAudio
+import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
+import Metal
 import XCTest
 @testable import LumeKit
 
@@ -773,5 +776,396 @@ final class AudioTests: XCTestCase {
         }
         let file = try AVAudioFile(forWriting: url, settings: settings)
         try file.write(from: buffer)
+    }
+
+    // MARK: - Audio-Only Recipe Loudness Parity Tests
+
+    private func writeSolidMovie(to url: URL, width: Int = 160, height: Int = 90, frames: Int = 60, rate: Int32 = 30) async throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoColorPropertiesKey: [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+            ]
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height
+        ])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        for frame in 0..<frames {
+            while !input.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 1_000_000) }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &buffer)
+            let pixels = try XCTUnwrap(buffer)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            memset(CVPixelBufferGetBaseAddress(pixels), 96, CVPixelBufferGetDataSize(pixels))
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: Int64(frame), timescale: rate)))
+        }
+        input.markAsFinished()
+        writer.endSession(atSourceTime: CMTime(value: Int64(frames), timescale: rate))
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+    }
+
+    private func writeToneWAV(to url: URL, seconds: Double, amplitude: Double, frequency: Double = 997,
+                              from start: Double = 0, until end: Double? = nil) throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
+        let count = Int(seconds * 48000)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)))
+        buffer.frameLength = AVAudioFrameCount(count)
+        let startFrame = Int(start * 48000)
+        let endFrame = Int((end ?? seconds) * 48000)
+        let data = try XCTUnwrap(buffer.floatChannelData)
+        for ch in 0..<2 {
+            let phase = ch == 0 ? 0.0 : 0.4
+            for i in 0..<count {
+                if i >= startFrame && i < endFrame {
+                    data[ch][i] = Float(amplitude * sin(2 * .pi * frequency * Double(i) / 48000 + phase))
+                } else {
+                    data[ch][i] = 0
+                }
+            }
+        }
+        let file = try AVAudioFile(forWriting: url, settings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 48000,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ])
+        try file.write(from: buffer)
+    }
+
+    private func muxAudioIntoMovie(video: URL, audio: URL, to output: URL) async throws {
+        let composition = AVMutableComposition()
+        let vAsset = AVURLAsset(url: video)
+        let aAsset = AVURLAsset(url: audio)
+        let vTracks = try await vAsset.loadTracks(withMediaType: .video)
+        let aTracks = try await aAsset.loadTracks(withMediaType: .audio)
+        let vTrack = try XCTUnwrap(vTracks.first)
+        let aTrack = try XCTUnwrap(aTracks.first)
+        let vTarget = try XCTUnwrap(composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
+        let aTarget = try XCTUnwrap(composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid))
+        try vTarget.insertTimeRange(try await vTrack.load(.timeRange), of: vTrack, at: .zero)
+        try aTarget.insertTimeRange(try await aTrack.load(.timeRange), of: aTrack, at: .zero)
+        let session = try XCTUnwrap(AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough))
+        session.outputURL = output
+        session.outputFileType = .mov
+        await session.export()
+        XCTAssertEqual(session.status, .completed, "\(session.error.map(String.init(describing:)) ?? "")")
+    }
+
+    private func writeSolidPNG(to url: URL, width: Int = 64, height: Int = 64) throws {
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
+            samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: width * 3, bitsPerPixel: 24))
+        memset(try XCTUnwrap(bitmap.bitmapData), 120, width * height * 3)
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url)
+    }
+
+    /// Compares `measureLoudness` (audio-only `prepare`) against full `prepare(..., audioOnly: false)`.
+    private func assertRecipeLoudnessParity(_ recipeURL: URL, graphics: GraphicsAccess = .denied,
+                                            file: StaticString = #filePath, line: UInt = #line) async throws {
+        let fast = try await measureLoudness(recipeURL, graphics: graphics)
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+        let recipe = try loadRecipe(recipeURL)
+        try recipe.check()
+        try graphics.check(recipe)
+        let fullTimeline = try await prepare(recipe, root: recipeURL.deletingLastPathComponent(),
+                                             scope: nil, graphics: graphics, audioOnly: false)
+        let full = try await measureLoudness(asset: fullTimeline.asset, mix: fullTimeline.mix,
+                                             name: recipeURL.lastPathComponent)
+        XCTAssertEqual(fast.json, full.json, file: file, line: line)
+    }
+
+    func testMeasureLoudnessRecipeParityMainAudioTracksDuckingAndKeyframes() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        try await writeSolidMovie(to: folder.appendingPathComponent("vid.mov"), frames: 90)
+        try writeToneWAV(to: folder.appendingPathComponent("main.wav"), seconds: 3.0, amplitude: 0.25, frequency: 440, from: 0.4, until: 1.4)
+        try await muxAudioIntoMovie(video: folder.appendingPathComponent("vid.mov"),
+                                    audio: folder.appendingPathComponent("main.wav"),
+                                    to: folder.appendingPathComponent("talk.mov"))
+        try writeToneWAV(to: folder.appendingPathComponent("voice.wav"), seconds: 1.0, amplitude: 0.3, frequency: 660, from: 0.1, until: 0.9)
+        try writeToneWAV(to: folder.appendingPathComponent("music.wav"), seconds: 4.0, amplitude: 0.2, frequency: 220)
+
+        let recipeURL = folder.appendingPathComponent("mix.json")
+        try Data(#"""
+        {
+          "mode": "sdr",
+          "layout": "landscape",
+          "clips": [{"file": "talk.mov", "start": 0.2, "end": 2.6}],
+          "audio": {
+            "volume": 0.9,
+            "fadeIn": 0.2,
+            "fadeOut": 0.3,
+            "keyframes": [{"time": 0.5, "volume": 0.7}, {"time": 1.8, "volume": 1.0}]
+          },
+          "audioTracks": [
+            {"file": "voice.wav", "start": 1.2, "voice": true, "audio": {"volume": 0.8}},
+            {
+              "file": "music.wav",
+              "start": 0.0,
+              "end": 2.4,
+              "audio": {
+                "volume": 0.5,
+                "fadeIn": 0.3,
+                "fadeOut": 0.4,
+                "keyframes": [{"time": 1.0, "volume": 0.8}, {"time": 2.0, "volume": 0.4}],
+                "ducking": {"thresholdDB": -38, "floor": 0.2, "attack": 0.08, "hold": 0.04, "release": 0.2}
+              }
+            }
+          ]
+        }
+        """#.utf8).write(to: recipeURL)
+
+        try await assertRecipeLoudnessParity(recipeURL)
+    }
+
+    func testMeasureLoudnessRecipeParitySpeedHoldStillAndBlankClips() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        try await writeSolidMovie(to: folder.appendingPathComponent("vid.mov"), frames: 60)
+        try writeToneWAV(to: folder.appendingPathComponent("tone.wav"), seconds: 2.0, amplitude: 0.25, frequency: 997)
+        try await muxAudioIntoMovie(video: folder.appendingPathComponent("vid.mov"),
+                                    audio: folder.appendingPathComponent("tone.wav"),
+                                    to: folder.appendingPathComponent("clip.mov"))
+        try writeToneWAV(to: folder.appendingPathComponent("bed.wav"), seconds: 6.0, amplitude: 0.12, frequency: 330)
+        try writeSolidPNG(to: folder.appendingPathComponent("still.png"))
+
+        // With audioTracks spanning cursor duration (tests blank + still + speed + hold cursor math).
+        let mixedURL = folder.appendingPathComponent("speed_hold_mix.json")
+        try Data(#"""
+        {
+          "mode": "sdr",
+          "layout": "landscape",
+          "clips": [
+            {"duration": 0.4},
+            {"file": "still.png", "duration": 0.5},
+            {"file": "clip.mov", "end": 1.5, "speed": 1.5, "hold": 0.6},
+            {"file": "clip.mov", "start": 0.2, "end": 1.1, "speed": 0.75},
+            {"duration": 0.5}
+          ],
+          "audio": {"volume": 0.85, "fadeOut": 0.5},
+          "audioTracks": [
+            {"file": "bed.wav", "audio": {"volume": 0.4, "fadeIn": 0.3, "fadeOut": 0.4}}
+          ]
+        }
+        """#.utf8).write(to: mixedURL)
+        try await assertRecipeLoudnessParity(mixedURL)
+
+        // Single audio track without mix + trailing hold & blank (tests AVAssetReaderTrackOutput path).
+        let singleURL = folder.appendingPathComponent("single_hold_blank.json")
+        try Data(#"""
+        {
+          "mode": "sdr",
+          "layout": "landscape",
+          "clips": [
+            {"duration": 0.5},
+            {"file": "clip.mov", "end": 1.2, "speed": 1.2, "hold": 0.8},
+            {"duration": 0.5}
+          ]
+        }
+        """#.utf8).write(to: singleURL)
+        try await assertRecipeLoudnessParity(singleURL)
+    }
+
+    func testMeasureLoudnessRecipeParityUnmutedVideoAndGraphicsOverlay() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        try await writeSolidMovie(to: folder.appendingPathComponent("v.mov"), frames: 90)
+        try writeToneWAV(to: folder.appendingPathComponent("main.wav"), seconds: 3.0, amplitude: 0.2, frequency: 440)
+        try writeToneWAV(to: folder.appendingPathComponent("pip.wav"), seconds: 3.0, amplitude: 0.3, frequency: 880)
+        try writeToneWAV(to: folder.appendingPathComponent("gfx.wav"), seconds: 3.0, amplitude: 0.22, frequency: 660)
+        try await muxAudioIntoMovie(video: folder.appendingPathComponent("v.mov"),
+                                    audio: folder.appendingPathComponent("main.wav"),
+                                    to: folder.appendingPathComponent("main.mov"))
+        try await muxAudioIntoMovie(video: folder.appendingPathComponent("v.mov"),
+                                    audio: folder.appendingPathComponent("pip.wav"),
+                                    to: folder.appendingPathComponent("pip.mov"))
+        try await muxAudioIntoMovie(video: folder.appendingPathComponent("v.mov"),
+                                    audio: folder.appendingPathComponent("gfx.wav"),
+                                    to: folder.appendingPathComponent("gfx.mov"))
+
+        try Data(#"{"pip":{"kind":"video","x":0.5,"y":0,"width":0.5,"height":0.5},"title":{"kind":"text"}}"#.utf8)
+            .write(to: folder.appendingPathComponent("styles.json"))
+
+        // Fake hyperframes tool copies gfx.mov and records runs.
+        let tools = folder.appendingPathComponent("node_modules/.bin")
+        let unmutedProj = folder.appendingPathComponent("unmuted_gfx")
+        let mutedProj = folder.appendingPathComponent("muted_gfx")
+        for dir in [tools, unmutedProj, mutedProj] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try Data("unmuted".utf8).write(to: unmutedProj.appendingPathComponent("index.html"))
+        try Data("muted".utf8).write(to: mutedProj.appendingPathComponent("index.html"))
+        let tool = tools.appendingPathComponent("hyperframes")
+        try Data("""
+        #!/bin/sh
+        echo "$(basename "$PWD")" >> "$PWD/../runs"
+        while [ "$1" != --output ]; do shift; done
+        cp "$PWD/../gfx.mov" "$2"
+        """.utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+
+        let recipeURL = folder.appendingPathComponent("unmuted.json")
+        try Data(#"""
+        {
+          "mode": "sdr",
+          "layout": "landscape",
+          "styles": "styles.json",
+          "clips": [{"file": "main.mov"}],
+          "layers": [
+            {
+              "style": "pip",
+              "file": "pip.mov",
+              "sourceStart": 0.2,
+              "start": 0.3,
+              "end": 1.3,
+              "speed": 1.5,
+              "audio": {
+                "volume": 0.7,
+                "fadeIn": 0.1,
+                "ducking": {"thresholdDB": -40, "floor": 0.3, "attack": 0.05, "hold": 0.02, "release": 0.1}
+              }
+            },
+            {
+              "style": "pip",
+              "file": "pip.mov",
+              "enabled": false,
+              "audio": {"volume": 1.0}
+            },
+            {
+              "project": "unmuted_gfx",
+              "start": 1.0,
+              "end": 2.2,
+              "audio": {"volume": 0.6}
+            },
+            {
+              "project": "muted_gfx",
+              "start": 0.0,
+              "end": 1.0
+            }
+          ]
+        }
+        """#.utf8).write(to: recipeURL)
+
+        let access = GraphicsAccess(allowed: true)
+        let fast = try await measureLoudness(recipeURL, graphics: access)
+        let ranProjects = try String(contentsOf: folder.appendingPathComponent("runs"), encoding: .utf8)
+            .split(separator: "\n").map(String.init)
+        XCTAssertEqual(ranProjects, ["unmuted_gfx"], "Audio-only loudness must render only unmuted graphics projects")
+
+        if MTLCreateSystemDefaultDevice() != nil {
+            let fullSpec = try loadRecipe(recipeURL)
+            let fullTimeline = try await prepare(fullSpec, root: folder, scope: nil, graphics: access, audioOnly: false)
+            let full = try await measureLoudness(asset: fullTimeline.asset, mix: fullTimeline.mix, name: recipeURL.lastPathComponent)
+            XCTAssertEqual(fast.json, full.json)
+        }
+
+        // Unmuted non-video layer must still fail validation.
+        let badLayerURL = folder.appendingPathComponent("bad_layer_audio.json")
+        try Data(#"""
+        {
+          "mode": "sdr",
+          "layout": "landscape",
+          "styles": "styles.json",
+          "clips": [{"file": "main.mov"}],
+          "layers": [{"style": "title", "text": "Hi", "audio": {"volume": 0.5}}]
+        }
+        """#.utf8).write(to: badLayerURL)
+        do {
+            _ = try await measureLoudness(badLayerURL)
+            XCTFail("Expected non-video layer audio to fail")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("Layer audio requires video"), "\(error)")
+        }
+    }
+
+    func testMeasureLoudnessSkipsFollowSpeakersLUTTextAndMutedOverlays() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        try await writeSolidMovie(to: folder.appendingPathComponent("v.mov"), frames: 60)
+        try writeToneWAV(to: folder.appendingPathComponent("main.wav"), seconds: 2.0, amplitude: 0.2, frequency: 997)
+        try await muxAudioIntoMovie(video: folder.appendingPathComponent("v.mov"),
+                                    audio: folder.appendingPathComponent("main.wav"),
+                                    to: folder.appendingPathComponent("clip.mov"))
+        try writeToneWAV(to: folder.appendingPathComponent("music.wav"), seconds: 2.0, amplitude: 0.1, frequency: 330)
+
+        // Deliberately broken LUT and broken muted graphics tool: neither should be touched.
+        try Data("not a valid cube lut".utf8).write(to: folder.appendingPathComponent("broken.cube"))
+        try Data(#"{"title":{"kind":"text","font":"NonexistentFontName"},"pip":{"kind":"video"}}"#.utf8)
+            .write(to: folder.appendingPathComponent("styles.json"))
+        let tools = folder.appendingPathComponent("node_modules/.bin")
+        let mutedProj = folder.appendingPathComponent("muted_gfx")
+        for dir in [tools, mutedProj] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try Data("muted".utf8).write(to: mutedProj.appendingPathComponent("index.html"))
+        let tool = tools.appendingPathComponent("hyperframes")
+        try Data("#!/bin/sh\necho ran >> \"$PWD/../runs\"\nexit 1\n".utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+
+        let baselineURL = folder.appendingPathComponent("clean.json")
+        try Data(#"""
+        {
+          "mode": "sdr",
+          "layout": "reel",
+          "clips": [{"file": "clip.mov"}],
+          "audioTracks": [{"file": "music.wav", "audio": {"volume": 0.4}}]
+        }
+        """#.utf8).write(to: baselineURL)
+
+        let heavyURL = folder.appendingPathComponent("heavy.json")
+        try Data(#"""
+        {
+          "mode": "sdr",
+          "layout": "reel",
+          "followSpeakers": true,
+          "lut": "broken.cube",
+          "styles": "styles.json",
+          "clips": [{"file": "clip.mov"}],
+          "layers": [
+            {"style": "title", "text": "Title"},
+            {"style": "pip", "file": "missing_muted_overlay.mov"},
+            {"project": "muted_gfx"}
+          ],
+          "audioTracks": [{"file": "music.wav", "audio": {"volume": 0.4}}]
+        }
+        """#.utf8).write(to: heavyURL)
+
+        // Permission check still applies before skipping muted projects.
+        do {
+            _ = try await measureLoudness(heavyURL, graphics: .denied)
+            XCTFail("Expected --allow-projects check")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("--allow-projects"), "\(error)")
+        }
+
+        let expected = try await measureLoudness(baselineURL)
+        let actual = try await measureLoudness(heavyURL, graphics: GraphicsAccess(allowed: true))
+        XCTAssertEqual(actual.json, expected.json)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("runs").path),
+                       "Muted graphics project must not be rendered during loudness measurement")
     }
 }
