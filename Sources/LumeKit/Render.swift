@@ -182,7 +182,7 @@ func naturalFrameDuration(of asset: AVComposition) -> CMTime {
     return CMTime(value: Int64(90000 / Double(rate)), timescale: 90000)
 }
 
-func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas: CGSize, segments: [Segment],
+func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas: CGSize, segments: [Segment], gaps: [CMTimeRange],
             library: MediaLibrary, sources: [String]?, silent: Bool = false) async throws
     -> (composition: AVVideoComposition, audio: [MixInput], pictures: [Picture]) {
     guard let gpu = MTLCreateSystemDefaultDevice() else { throw Failure("Metal unavailable") }
@@ -261,7 +261,7 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
         }
         return picture.transformed(by: placement)
     }
-    video.instructions = [FrameInstruction(track: track, duration: asset.duration, overlays: trackIDs) { source, output, request in
+    video.instructions = [FrameInstruction(track: track, duration: asset.duration, overlays: trackIDs, gaps: gaps) { source, output, request in
         let time = request.compositionTime.seconds
         let segment = segments.current(at: request.compositionTime)
         var frame: CIImage?

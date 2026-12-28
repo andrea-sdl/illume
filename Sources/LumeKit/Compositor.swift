@@ -8,15 +8,20 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol {
     let passthroughTrackID = kCMPersistentTrackID_Invalid
     let trackID: CMPersistentTrackID
     let overlays: [CMPersistentTrackID]
+    /// Where a clip's sound goes on after its last picture, as phones often record it.
+    let gaps: [CMTimeRange]
     var requiredSourceTrackIDs: [NSValue]? { ([trackID] + overlays).map { NSNumber(value: $0) } }
     let draw: @Sendable (CVPixelBuffer, CVPixelBuffer, AVAsynchronousVideoCompositionRequest) throws -> Void
 
-    init(track: AVAssetTrack, duration: CMTime, overlays: [CMPersistentTrackID], draw: @escaping @Sendable (CVPixelBuffer, CVPixelBuffer, AVAsynchronousVideoCompositionRequest) throws -> Void) {
+    init(track: AVAssetTrack, duration: CMTime, overlays: [CMPersistentTrackID], gaps: [CMTimeRange], draw: @escaping @Sendable (CVPixelBuffer, CVPixelBuffer, AVAsynchronousVideoCompositionRequest) throws -> Void) {
         timeRange = CMTimeRange(start: .zero, duration: duration)
         trackID = track.trackID
+        self.gaps = gaps
         self.overlays = overlays
         self.draw = draw
     }
+
+    func hasNoPicture(at time: CMTime) -> Bool { gaps.contains { $0.containsTime(time) } }
 }
 
 // Keep the decoded transfer curve through compositing. The default CI filter
@@ -51,12 +56,14 @@ class Compositor: NSObject, AVVideoCompositing {
     ]
     var sourcePixelBufferAttributes: [String: any Sendable]? { requiredPixelBufferAttributesForRenderContext }
 
+    private var lastSource: CVPixelBuffer?
+
     func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
 
     func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
         autoreleasepool {
             guard let instruction = request.videoCompositionInstruction as? FrameInstruction,
-                  let source = request.sourceFrame(byTrackID: instruction.trackID),
+                  let source = source(for: request, instruction),
                   let output = request.renderContext.newPixelBuffer() else {
                 request.finish(with: Failure("Missing frame or output buffer"))
                 return
@@ -68,5 +75,14 @@ class Compositor: NSObject, AVVideoCompositing {
                 request.finish(with: error)
             }
         }
+    }
+
+    /// Holds the last picture in a gap. Anywhere else, a missing picture is a mistake.
+    private func source(for request: AVAsynchronousVideoCompositionRequest, _ instruction: FrameInstruction) -> CVPixelBuffer? {
+        if let source = request.sourceFrame(byTrackID: instruction.trackID) {
+            lastSource = source
+            return source
+        }
+        return instruction.hasNoPicture(at: request.compositionTime) ? lastSource : nil
     }
 }

@@ -298,6 +298,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     var cursor = CMTime.zero, canvas = CGSize.zero, hasAudio = false
     var firstTransfer: String?
     var segments = [Segment]()
+    var gaps = [CMTimeRange]()
     // Read before the movies open, to notice one that changes while Illume works.
     var sources = !skipVideo && spec.followSpeakers == true ? sourceStates(spec.clips, root: root) : nil
     // Clips on an SDR timeline can differ, because each one is placed on the frame by itself.
@@ -384,6 +385,8 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
             default: break
             }
             cursor = cursor + (try insert(range, of: track, into: video, at: cursor, speed: speed, hold: clip.hold ?? 0))
+            let pictureEnd = try await clipStart + scaled(track.load(.timeRange).end - start, by: speed)
+            if clipStart < pictureEnd && pictureEnd < cursor { gaps.append(CMTimeRange(start: pictureEnd, end: cursor)) }
             try Zoom.check(clip.zooms ?? [], duration: (cursor - clipStart).seconds)
         } else {
             let hold = clip.hold ?? 0
@@ -425,7 +428,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
         if spec.styles != nil { _ = try loadStyles(spec, root: root) }
     } else if !skipVideo && spec.mode != .copy {
         try await spec.renderGraphics(root: root, duration: cursor.seconds, access: graphics)
-        let rendered = try await render(asset, spec, root, canvas, segments: segments, library: library, sources: sources, silent: silent)
+        let rendered = try await render(asset, spec, root, canvas, segments: segments, gaps: gaps, library: library, sources: sources, silent: silent)
         composition = rendered.composition
         overlays = rendered.audio
         pictures += rendered.pictures

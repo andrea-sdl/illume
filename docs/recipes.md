@@ -36,6 +36,7 @@ illume cut.json output.mov
   copies the picture instead of encoding it again. It keeps the codec, frame rate
   and quality of the source, so an HEVC source stays HEVC, also in `.mp4`. Set
   `fps` to encode it again. Trimmed or edited clips are always encoded.
+- When a clip's sound lasts longer than its picture, the last picture stays on screen.
 - Illume refuses fields it does not know, in recipes and in styles files, and
   suggests the closest name. Run [`illume check`](#check-before-you-render) to
   find mistakes without rendering.

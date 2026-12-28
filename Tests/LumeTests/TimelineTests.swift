@@ -1906,4 +1906,33 @@ final class TimelineTests: XCTestCase {
         let toneMapInfo = try await inspectVideo(toneMapOut)
         XCTAssertFalse(isHDR(toneMapInfo.transfer), "HDR -> SDR tone-map must produce SDR transfer")
     }
+
+    private func soundRecipe(_ clips: [String], mode: String = "sdr") throws -> URL {
+        let list = clips.map { #"{"file":"\#($0)"}"# }.joined(separator: ",")
+        let sound = mode == "copy" ? "" : #","audioTracks":[{"file":"music.wav","end":1,"audio":{"volume":0.3}}]"#
+        let file = root.appendingPathComponent(UUID().uuidString + ".json")
+        try Data(#"{"mode":"\#(mode)","clips":[\#(list)]\#(sound)}"#.utf8).write(to: file)
+        return file
+    }
+
+    func testLastPictureStaysWhileSoundGoesOn() async throws {
+        let (red, blue) = (red, blue)
+        try await encodedMovie("picture.mov", width: 320, height: 180, frames: 30) { frame, _ in frame < 15 ? red : blue }
+        try await encodedMovie("next.mov", width: 320, height: 180, frames: 30) { _, _ in red }
+        try tone("sound.wav", seconds: 1.5, amplitude: 0.2)
+        try tone("music.wav", seconds: 2, amplitude: 0.2)
+        try await mux(video: "picture.mov", audio: "sound.wav", to: "phone.mov")
+
+        let clips = #"[{"file":"phone.mov"},{"file":"next.mov"}]"#
+        let encoded = root.appendingPathComponent("encoded.json")
+        try Data(#"{"mode":"sdr","fps":30,"clips":\#(clips)}"#.utf8).write(to: encoded)
+        for (name, recipe) in [("encoded", encoded), ("sound", try soundRecipe(["phone.mov", "next.mov"]))] {
+            let output = root.appendingPathComponent(name + ".mov")
+            let seconds = try await export(recipe, to: output)
+            XCTAssertEqual(seconds, 2.5, accuracy: 0.05, name)
+            let result = try self.recipe(#""clips":[{"file":"\#(name).mov"}]"#)
+            try await expect(colors(result, at: 1.4, [(0.5, 0.5)]), [blue], "\(name): the last picture stays")
+            try await expect(colors(result, at: 1.6, [(0.5, 0.5)]), [red], "\(name): the next clip starts on time")
+        }
+    }
 }

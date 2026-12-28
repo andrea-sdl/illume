@@ -66,6 +66,8 @@ func transcode(_ streams: [(AVAssetReaderOutput, AVAssetWriterInput)], from read
                         pairs.remove(at:index)
                         return
                     }
+                    // An empty sample marks a gap. A copy would keep it, and nothing would show there.
+                    if sample.numSamples == 0 && target.mediaType == .video { return }
                     guard target.append(sample) else { throw writer.error ?? Failure("Cannot encode sample") }
                 }
             }
