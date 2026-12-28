@@ -62,9 +62,14 @@ final class AudioTests: XCTestCase {
         let local = max(0, min(duration, time - start))
         let base = settings.gain(at: local, duration: duration)
         guard let duck = settings.ducking else { return base }
-        let ranges = sidechain.flatMap { $0.activeRanges(threshold: duck.thresholdDB, hold: duck.hold) }.filter {
-            $0.upperBound + duck.release > start && $0.lowerBound - duck.attack < start + duration
-        }.sorted { $0.lowerBound < $1.lowerBound }
+        var rawRanges = [Range<Double>]()
+        for level in sidechain {
+            rawRanges.append(contentsOf: level.activeRanges(threshold: duck.thresholdDB, hold: duck.hold))
+        }
+        let filtered = rawRanges.filter { range in
+            range.upperBound + duck.release > start && range.lowerBound - duck.attack < start + duration
+        }
+        let ranges = filtered.sorted { $0.lowerBound < $1.lowerBound }
         return base * duck.gain(at: time, ranges: ranges)
     }
 
