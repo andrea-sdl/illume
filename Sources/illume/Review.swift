@@ -174,15 +174,20 @@ final class Session: ObservableObject {
                 await self?.showRendering(project)
             }
             var previous: String?
+            var checked: String?
             while !Task.isCancelled {
                 var attempted: String?
                 do {
                     try scope?.validate(url, sidecar: true)
                     let version = try await Preview.version(of: url, scope: scope, edit: edit)
-                    if version != previous {
+                    // A preview cannot replace the one behind an open note. Build it once to report its errors,
+                    // then again when the note closes, not on every check.
+                    let noteOpen = self.map { $0.point != nil || $0.anchor != nil } ?? false
+                    if version != previous && !(noteOpen && version == checked) {
                         attempted = version
                         let preview = try await Preview(url, scope: scope, edit: edit, graphics: access)
                         guard !Task.isCancelled, let self else { return }
+                        checked = version
                         self.rendering = nil
                         if self.point == nil && self.anchor == nil {
                             let initial = self.revision == 0
