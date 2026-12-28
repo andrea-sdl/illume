@@ -1989,6 +1989,36 @@ final class TimelineTests: XCTestCase {
         }
     }
 
+    func testPlainJoinsOfWholeH264FilesAreCopied() async throws {
+        try await encodedMovie("a.mov", width: 320, height: 180, frames: 45) { frame, _ in [UInt8(frame * 5), 80, 80] }
+        try await encodedMovie("b.mov", width: 320, height: 180, frames: 30) { frame, _ in [80, UInt8(frame * 8), 80] }
+        try await encodedMovie("hevc.mov", width: 320, height: 180, frames: 30, codec: .hevc) { _, _ in [80, 80, 80] }
+        func file(_ fields: String) throws -> URL {
+            let file = root.appendingPathComponent(UUID().uuidString + ".json")
+            try Data("{\(fields)}".utf8).write(to: file)
+            return file
+        }
+        let join = try file(#""mode":"sdr","clips":[{"file":"a.mov"},{"file":"b.mov"}]"#)
+        let output = root.appendingPathComponent("join.mp4")
+        let seconds = try await export(join, to: output)
+        XCTAssertEqual(seconds, 2.5, accuracy: 0.01)
+        let first = try await samples(root.appendingPathComponent("a.mov")).pictures
+        let second = try await samples(root.appendingPathComponent("b.mov")).pictures
+        let joined = try await samples(output).pictures
+        XCTAssertEqual(joined, first + second)
+
+        let encoded = [
+            "a single file": #""mode":"sdr","clips":[{"file":"a.mov"}]"#,
+            "a trimmed clip": #""mode":"sdr","clips":[{"file":"a.mov","end":1},{"file":"b.mov"}]"#,
+            "a set frame rate": #""mode":"sdr","fps":30,"clips":[{"file":"a.mov"},{"file":"b.mov"}]"#,
+            "HEVC, as sdr promises H.264": #""mode":"sdr","clips":[{"file":"hevc.mov"},{"file":"hevc.mov"}]"#
+        ]
+        for (name, fields) in encoded {
+            let isCopied = try await copiesPictures(file(fields))
+            XCTAssertFalse(isCopied, name)
+        }
+    }
+
     func testDamagedFilesAreNotCopied() async throws {
         try tone("music.wav", seconds: 2, amplitude: 0.2)
         // Noise keeps the pictures large enough to damage one.

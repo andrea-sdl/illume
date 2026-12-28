@@ -185,11 +185,12 @@ struct RemuxVideo {
 /// directly while mixing and AAC-encoding audio. Every clip must be a whole, plain-timed
 /// H.264 or HEVC file starting on a sync sample, sharing one format and transform.
 private func remuxableVideo(_ spec: Recipe, originalMode: Mode, library: MediaLibrary) async throws -> RemuxVideo? {
-    // Only for video render modes where audio is edited. A .copy join that downgraded
-    // to re-encoding must stay on the re-encode path.
+    // Only for video render modes where audio is edited or files are joined. A single file with
+    // no edits is encoded, to convert or shrink it. A .copy join that downgraded to re-encoding
+    // must stay on the re-encode path.
     guard originalMode != .copy, [.sdr, .hlg, .pq].contains(spec.mode) else { return nil }
     let hasAudioEdit = spec.audio != nil || !(spec.audioTracks ?? []).isEmpty || spec.clips.contains { $0.soundtrack != nil }
-    guard hasAudioEdit else { return nil }
+    guard hasAudioEdit || spec.clips.count > 1 else { return nil }
     // Zero visual edits at the recipe level.
     guard spec.layout == nil, spec.focus == nil, spec.stabilization == nil, spec.cropZoom == nil,
           spec.shots == nil, spec.followSpeakers != true, spec.lut == nil, spec.pqLUT == nil,
@@ -209,6 +210,8 @@ private func remuxableVideo(_ spec: Recipe, originalMode: Mode, library: MediaLi
         guard formats.count == 1, let format = formats.first else { return nil }
         let codec = CMFormatDescriptionGetMediaSubType(format)
         guard codec == kCMVideoCodecType_H264 || codec == kCMVideoCodecType_HEVC else { return nil }
+        // A plain sdr join promises H.264.
+        if !hasAudioEdit && spec.mode == .sdr && codec == kCMVideoCodecType_HEVC { return nil }
         // Never bypass HDR -> SDR tone mapping.
         let tf = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
         if spec.mode == .sdr && isHDR(tf) { return nil }
