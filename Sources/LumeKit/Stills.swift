@@ -52,10 +52,48 @@ func repeatingParts(_ spec: Recipe, segments: [Segment], styles: [String: Look],
     return parts + [ExportPart(start: done, length: nil)]
 }
 
+/// Cuts one part out of the timeline, as a short timeline of its own that starts at zero.
+/// An export of a time range that starts or ends inside a stretched frame may never return. So the
+/// stand-in movie of a still ends where the part does and begins again. Its frames are never drawn.
+/// Returns nil when an edge of the part is inside anything else.
+func cutPart(_ range: CMTimeRange, of timeline: Timeline) -> (asset: AVComposition, video: AVVideoComposition)? {
+    guard let asset = timeline.asset.mutableCopy() as? AVMutableComposition,
+          let video = timeline.composition?.mutableCopy() as? AVMutableVideoComposition,
+          let instruction = video.instructions.first as? FrameInstruction,
+          let main = asset.track(withTrackID: instruction.trackID) else { return nil }
+    asset.tracks(withMediaType: .audio).forEach(asset.removeTrack)
+    for track in asset.tracks(withMediaType: .video) {
+        var segments = [AVCompositionTrackSegment]()
+        for segment in track.segments {
+            let target = segment.timeMapping.target
+            let inside = [range.start, range.end].filter { target.start < $0 && $0 < target.end }
+            guard !segment.isEmpty, !inside.isEmpty else {
+                segments.append(segment)
+                continue
+            }
+            guard track == main, timeline.segments.current(at: target.start).isStill, let movie = segment.sourceURL else { return nil }
+            for (start, end) in zip([target.start] + inside, inside + [target.end]) {
+                segments.append(AVCompositionTrackSegment(url: movie, trackID: segment.sourceTrackID,
+                                                          sourceTimeRange: segment.timeMapping.source,
+                                                          targetTimeRange: CMTimeRange(start: start, end: end)))
+            }
+        }
+        track.segments = segments
+    }
+    if range.end < asset.duration { asset.removeTimeRange(CMTimeRange(start: range.end, end: asset.duration)) }
+    if range.start > .zero { asset.removeTimeRange(CMTimeRange(start: .zero, end: range.start)) }
+    guard asset.duration == range.duration else { return nil }
+    let shown = instruction.overlays.filter { id in asset.track(withTrackID: id)?.segments.contains { !$0.isEmpty } == true }
+    video.instructions = [FrameInstruction(track: main, duration: range.duration, overlays: shown, offset: range.start,
+                                           draw: instruction.draw)]
+    return (asset, video)
+}
+
 /// Exports a timeline where nothing moves for a long time by encoding each part once and copying
-/// it as often as it repeats. Returns false when the parts would not play as one movie.
+/// it as often as it repeats. Returns false when the parts would not play as one movie,
+/// and throws `Stalled` when AVFoundation gets stuck on one.
 func exportRepeating(_ timeline: Timeline, root: URL, to file: URL) async throws -> Bool {
-    guard let composition = timeline.composition, timeline.segments.contains(where: \.isStill),
+    guard timeline.composition != nil, timeline.segments.contains(where: \.isStill),
           let parts = try repeatingParts(timeline.recipe, segments: timeline.segments,
                                          styles: loadStyles(timeline.recipe, root: root), duration: timeline.duration.seconds)
     else { return false }
@@ -65,11 +103,9 @@ func exportRepeating(_ timeline: Timeline, root: URL, to file: URL) async throws
     defer { try? FileManager.default.removeItem(at: folder) }
 
     let joined = AVMutableComposition()
-    guard let picture = timeline.asset.mutableCopy() as? AVMutableComposition,
-          let sound = timeline.asset.mutableCopy() as? AVMutableComposition,
-          let video = joined.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+    guard let sound = timeline.asset.mutableCopy() as? AVMutableComposition,
+          let copies = joined.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
     else { return false }
-    picture.tracks(withMediaType: .audio).forEach(picture.removeTrack)
     sound.tracks(withMediaType: .video).forEach(sound.removeTrack)
 
     var format: CMFormatDescription?
@@ -78,9 +114,9 @@ func exportRepeating(_ timeline: Timeline, root: URL, to file: URL) async throws
         let start = CMTime(value: Int64(part.start), timescale: 1)
         let length = part.length.map { CMTime(value: Int64($0), timescale: 1) } ?? timeline.asset.duration - start
         let encoded = folder.appendingPathComponent("\(index).mov")
-        try await encode(picture, preset: timeline.preset, to: encoded) { session in
-            session.videoComposition = composition
-            session.timeRange = CMTimeRange(start: start, duration: length)
+        guard let (picture, video) = cutPart(CMTimeRange(start: start, duration: length), of: timeline) else { return false }
+        try await encode(picture, preset: timeline.preset, to: encoded, givesUp: true) { session in
+            session.videoComposition = video
             // As in a whole export, a part that opens on a flat background needs two passes.
             session.canPerformMultiplePassesOverSourceMediaData = timeline.segments.current(at: start).isStill
         }
@@ -92,12 +128,12 @@ func exportRepeating(_ timeline: Timeline, root: URL, to file: URL) async throws
               format == nil || CMFormatDescriptionEqual(found, otherFormatDescription: format) else { return false }
         format = found
         for copy in 0..<part.count {
-            try video.insertTimeRange(range, of: track, at: start + CMTimeMultiply(length, multiplier: Int32(copy)))
+            try copies.insertTimeRange(range, of: track, at: start + CMTimeMultiply(length, multiplier: Int32(copy)))
         }
     }
     if !sound.tracks.isEmpty {
         let encoded = folder.appendingPathComponent("sound.mov")
-        try await encode(sound, preset: timeline.preset, to: encoded) { $0.audioMix = timeline.mix }
+        try await encode(sound, preset: timeline.preset, to: encoded, givesUp: true) { $0.audioMix = timeline.mix }
         let movie = AVURLAsset(url: encoded, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         guard let track = try await movie.loadTracks(withMediaType: .audio).first,
               let audio = joined.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
@@ -105,6 +141,6 @@ func exportRepeating(_ timeline: Timeline, root: URL, to file: URL) async throws
         let range = try await track.load(.timeRange)
         try audio.insertTimeRange(range, of: track, at: range.start)
     }
-    try await encode(joined, preset: AVAssetExportPresetPassthrough, to: file)
+    try await encode(joined, preset: AVAssetExportPresetPassthrough, to: file, givesUp: true)
     return true
 }

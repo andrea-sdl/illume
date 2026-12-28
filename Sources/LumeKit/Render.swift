@@ -261,9 +261,9 @@ func render(_ asset: AVMutableComposition, _ spec: Recipe, _ root: URL, _ canvas
         }
         return picture.transformed(by: placement)
     }
-    video.instructions = [FrameInstruction(track: track, duration: asset.duration, overlays: trackIDs) { source, output, request in
-        let time = request.compositionTime.seconds
-        let segment = segments.current(at: request.compositionTime)
+    video.instructions = [FrameInstruction(track: track, duration: asset.duration, overlays: trackIDs) { source, output, request, moment in
+        let time = moment.seconds
+        let segment = segments.current(at: moment)
         var frame: CIImage?
         switch segment.content {
         case .movie(let orientation, let mapper):

@@ -1924,4 +1924,44 @@ final class TimelineTests: XCTestCase {
         XCTAssertThrowsError(try result.get())
         XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)), ["styles.json", file.lastPathComponent])
     }
+
+    func testRepeatedPartsNeverCutAStretchedStill() async throws {
+        try picture("green.png", width: 320, height: 180, color: [0, 255, 0])
+        try await movie("red.mov", width: 320, height: 180, frames: 120) { _, _ in [255, 0, 0] }
+        try tone("music.wav", seconds: 60, amplitude: 0.2)
+        let file = try recipe(#"""
+        "clips":[{"file":"red.mov"},{"file":"green.png","duration":56.37}],
+        "layers":[{"style":"title","text":"Hello there","start":6,"end":50,"fade":0.5}],
+        "audioTracks":[{"file":"music.wav","end":60}]
+        """#, styles: #"{"title":{"kind":"text","y":0.8,"height":0.2,"size":0.1}}"#)
+
+        let timeline = try await prepare(loadRecipe(file), root: root, scope: nil, graphics: .denied)
+        let parts = try XCTUnwrap(repeatingParts(timeline.recipe, segments: timeline.segments,
+                                                 styles: loadStyles(timeline.recipe, root: root), duration: timeline.duration.seconds))
+        XCTAssertEqual(parts.map(\.start), [0, 7, 47])
+        for part in parts {
+            let start = CMTime(value: Int64(part.start), timescale: 1)
+            let length = part.length.map { CMTime(value: Int64($0), timescale: 1) } ?? timeline.duration - start
+            let cut = try XCTUnwrap(cutPart(CMTimeRange(start: start, duration: length), of: timeline))
+            let still = try XCTUnwrap(cut.asset.tracks(withMediaType: .video).first?.segments.last).timeMapping
+            XCTAssertEqual(still.source, CMTimeRange(start: .zero, duration: CMTime(value: 1, timescale: 1)), "A part must use the whole stand-in")
+            XCTAssertEqual(still.target.end, length)
+        }
+        let second = CMTime(value: 1, timescale: 1)
+        XCTAssertNil(cutPart(CMTimeRange(start: second, duration: second), of: timeline), "Footage must stay whole")
+
+        // This export never returned when a part started or ended inside the still.
+        let output = root.appendingPathComponent("out.mp4")
+        let seconds = try await export(file, to: output)
+        XCTAssertEqual(seconds, 60.37, accuracy: 0.05)
+        let encoded = try await samples(output)
+        XCTAssertEqual(encoded.pictures.count, 1812)
+        let start = 7 * 30
+        XCTAssertTrue(encoded.pictures[start..<start + 150] == encoded.pictures[start + 150..<start + 300], "The still part must repeat")
+        let check = root.appendingPathComponent("check.json")
+        try Data(#"{"mode":"sdr","clips":[{"file":"out.mp4"}]}"#.utf8).write(to: check)
+        for (time, color) in [(3.95, red), (4.0, green), (7.0, green), (46.99, green), (47.0, green), (60.3, green)] {
+            expect(try await colors(check, at: time, [(0.5, 0.5)]), [color], "At \(time) seconds")
+        }
+    }
 }
