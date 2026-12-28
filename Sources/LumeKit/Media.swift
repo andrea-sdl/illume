@@ -139,9 +139,13 @@ func insert(_ range: CMTimeRange, of source: AVAssetTrack, into target: AVMutabl
 /// Adds sound at its new speed without changing its pitch. AVFoundation starts everything
 /// after a stretched section slightly late, so this stretches the sound into a file of the
 /// exact length and adds that at normal speed.
+/// When `silent` is true, scales the track in place without decoding or writing a stretched file.
 func insertSound(_ range: CMTimeRange, of track: AVAssetTrack, from source: AVURLAsset, into target: AVMutableCompositionTrack,
-                 at start: CMTime, speed: Double) async throws {
-    if speed == 1 { return try target.insertTimeRange(range, of: track, at: start) }
+                 at start: CMTime, speed: Double, silent: Bool = false) async throws {
+    if speed == 1 || silent {
+        try insert(range, of: track, into: target, at: start, speed: speed)
+        return
+    }
     let sound = try await stretched(range, of: track, from: source, speed: speed, cache: mediaCache())
     guard let ready = try await sound.loadTracks(withMediaType: .audio).first else { throw Failure("Cannot change the speed of sound") }
     try await target.insertTimeRange(ready.load(.timeRange), of: ready, at: start)

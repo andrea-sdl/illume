@@ -13,7 +13,7 @@ struct VideoLayer {
     let graded: Bool
 
     init(_ layer: Layer, in composition: AVMutableComposition, library: MediaLibrary,
-         duration: Double, mode: Mode) async throws {
+         duration: Double, mode: Mode, silent: Bool = false) async throws {
         guard let file = layer.project ?? layer.file, !file.isEmpty else { throw Failure("Missing overlay video") }
         let source: AVURLAsset
         if let rendered = layer.rendered {
@@ -65,7 +65,7 @@ struct VideoLayer {
         let overlap = CMTimeRangeGetIntersection(sourceRange, otherRange: audioRange)
         try require(overlap.isValid && !overlap.isEmpty, "Missing overlay audio in selected range")
         try await insertSound(overlap, of: sound, from: source, into: destination,
-                              at: start + scaled(overlap.start - sourceRange.start, by: speed), speed: speed)
+                              at: start + scaled(overlap.start - sourceRange.start, by: speed), speed: speed, silent: silent)
         audio = MixInput(track: destination, settings: settings, start: start.seconds,
                          duration: scaled(sourceRange.duration, by: speed).seconds)
     }

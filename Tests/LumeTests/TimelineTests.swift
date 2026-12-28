@@ -354,6 +354,178 @@ final class TimelineTests: XCTestCase {
         }
     }
 
+    /// Joins a video file and an audio file without decoding either track.
+    private func mux(video videoName: String, audio audioName: String, to outputName: String) async throws {
+        let composition = AVMutableComposition()
+        let vAsset = AVURLAsset(url: root.appendingPathComponent(videoName))
+        let aAsset = AVURLAsset(url: root.appendingPathComponent(audioName))
+        let vTracks = try await vAsset.loadTracks(withMediaType: .video)
+        let aTracks = try await aAsset.loadTracks(withMediaType: .audio)
+        let vTrack = try XCTUnwrap(vTracks.first)
+        let aTrack = try XCTUnwrap(aTracks.first)
+        let vTarget = try XCTUnwrap(composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
+        let aTarget = try XCTUnwrap(composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid))
+        try vTarget.insertTimeRange(try await vTrack.load(.timeRange), of: vTrack, at: .zero)
+        try aTarget.insertTimeRange(try await aTrack.load(.timeRange), of: aTrack, at: .zero)
+        let session = try XCTUnwrap(AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough))
+        session.outputURL = root.appendingPathComponent(outputName)
+        session.outputFileType = .mov
+        await session.export()
+        XCTAssertEqual(session.status, .completed, "\(session.error.map(String.init(describing:)) ?? "")")
+    }
+
+    private func cachedStretchedFiles() -> Set<String> {
+        guard let cache = try? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
+            .appendingPathComponent("Illume/media"),
+              let names = try? FileManager.default.contentsOfDirectory(atPath: cache.path) else { return [] }
+        return Set(names.filter { $0.hasSuffix(".caf") })
+    }
+
+    func testSilentPreviewSkipsStretchingSound() async throws {
+        try await movie("video.mov", width: 320, height: 180, frames: 30) { frame, right in
+            [UInt8(frame * 8), UInt8(right ? 200 : 40), UInt8(240 - frame * 8)]
+        }
+        try tone("clean.wav", seconds: 1, amplitude: 0.25)
+        try damagedTone("damaged.m4a")
+        try await mux(video: "video.mov", audio: "clean.wav", to: "clean.mov")
+
+        func collect(_ preview: LumeKit.Preview, step: Double) async throws -> (single: Data, stream: [Data], sheet: Data) {
+            var single = Data()
+            try await preview.frames(start: 0.2, count: 1, step: 1) { single = $1 }
+            var stream = [Data]()
+            try await preview.frames(start: 0.05, count: 5, step: step) { stream.append($1) }
+            let sheet = try await preview.sheet()
+            return (single, stream, sheet)
+        }
+
+        for (speed, step) in [(1.5, 0.1), (0.5, 0.2)] {
+            let cleanFile = try recipe(#""clips":[{"file":"clean.mov","speed":\#(speed)}]"#)
+            let before = cachedStretchedFiles()
+            let silent = try await Preview(cleanFile, silent: true)
+            let silentOut = try await collect(silent, step: step)
+            XCTAssertEqual(cachedStretchedFiles().subtracting(before), [], "Silent preview must not write stretched .caf files for speed \(speed)")
+
+            let full = try await Preview(cleanFile, silent: false)
+            let fullOut = try await collect(full, step: step)
+            XCTAssertEqual(silent.duration, full.duration, accuracy: 1e-6)
+            XCTAssertEqual(silent.timeline.asset.duration.seconds, full.timeline.asset.duration.seconds, accuracy: 1e-4)
+            XCTAssertEqual(silentOut.single, fullOut.single, "Single frame mismatch at speed \(speed)")
+            XCTAssertEqual(silentOut.stream, fullOut.stream, "Stream mismatch at speed \(speed)")
+            XCTAssertEqual(silentOut.sheet, fullOut.sheet, "Sheet mismatch at speed \(speed)")
+
+            let damagedFile = try recipe(#""clips":[{"file":"video.mov","soundtrack":"damaged.m4a","speed":\#(speed)}]"#)
+            let damagedOut = try await collect(try await Preview(damagedFile, silent: true), step: step)
+            XCTAssertEqual(damagedOut.single, fullOut.single, "Silent preview must not decode damaged soundtrack at speed \(speed)")
+            XCTAssertEqual(damagedOut.sheet, fullOut.sheet)
+            let report = try await check(damagedFile)
+            XCTAssertFalse(report.ok, "Check must still decode and fail on damaged soundtrack at speed \(speed)")
+        }
+    }
+
+    func testSilentAudioOnlyModePreservesDurationAndValidation() async throws {
+        try tone("two.wav", seconds: 2, amplitude: 0.25)
+        try tone("short.wav", seconds: 0.5, amplitude: 0.25)
+        try damagedTone("damaged.m4a")
+        try await movie("mute.mov", width: 160, height: 90, frames: 30) { _, _ in [128, 128, 128] }
+
+        func prepareSilent(_ json: String) async throws -> Timeline {
+            let file = root.appendingPathComponent(UUID().uuidString + ".json")
+            try Data(json.utf8).write(to: file)
+            let spec = try loadRecipe(file)
+            try spec.check()
+            return try await prepare(spec, root: root, scope: nil, graphics: .denied, silent: true)
+        }
+
+        let before = cachedStretchedFiles()
+        let timeline = try await prepareSilent(#"{"mode":"audio","clips":[{"file":"two.wav","speed":1.5},{"file":"two.wav","speed":0.5}]}"#)
+        XCTAssertEqual(cachedStretchedFiles().subtracting(before), [], "Silent audio-only prepare must not write stretched .caf files")
+        let expected = 2.0 / 1.5 + 2.0 / 0.5
+        XCTAssertEqual(timeline.duration.seconds, expected, accuracy: 1e-4)
+        XCTAssertEqual(timeline.asset.duration.seconds, expected, accuracy: 1e-4)
+        XCTAssertTrue(timeline.hasAudio)
+
+        let damaged = try await prepareSilent(#"{"mode":"audio","clips":[{"file":"damaged.m4a","speed":1.5}]}"#)
+        XCTAssertEqual(damaged.duration.seconds, 1.0 / 1.5, accuracy: 1e-4)
+        XCTAssertEqual(damaged.asset.duration.seconds, 1.0 / 1.5, accuracy: 1e-4)
+
+        for (json, message) in [
+            (#"{"mode":"audio","clips":[{"file":"two.wav","soundtrack":"missing.wav","speed":1.5}]}"#, "Cannot read missing.wav"),
+            (#"{"mode":"audio","clips":[{"file":"two.wav","soundtrack":"short.wav","speed":1.5}]}"#, "Replacement audio does not cover cut"),
+            (#"{"mode":"audio","clips":[{"file":"mute.mov","speed":1.5}]}"#, "Missing audio"),
+            (#"{"mode":"audio","clips":[{"file":"two.wav","speed":1.5}],"audio":{"volume":2}}"#, "Invalid volume")
+        ] {
+            do {
+                _ = try await prepareSilent(json)
+                XCTFail("\(message) was not reported")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains(message), "\(error) is not \(message)")
+            }
+        }
+    }
+
+    func testSilentVideoOverlayWithSpeedAndAudio() async throws {
+        let (red, blue) = (red, blue)
+        try await movie("overlay.mov", width: 320, height: 180, frames: 30) { frame, _ in frame < 15 ? red : blue }
+        try tone("late.wav", seconds: 1, amplitude: 0.25, from: 0.5)
+        try damagedTone("damaged.m4a")
+        try await mux(video: "overlay.mov", audio: "late.wav", to: "overlay-clean.mov")
+        try await mux(video: "overlay.mov", audio: "damaged.m4a", to: "overlay-damaged.mov")
+
+        let styles = #"{"pip":{"kind":"video","x":0.5,"y":0,"width":0.5,"height":0.5}}"#
+        let cleanFile = try recipe(#""clips":[{"duration":2}],"layers":[{"style":"pip","file":"overlay-clean.mov","start":0,"end":0.5,"speed":2,"audio":{"volume":1}}]"#, styles: styles)
+        let damagedFile = try recipe(#""clips":[{"duration":2}],"layers":[{"style":"pip","file":"overlay-damaged.mov","start":0,"end":0.5,"speed":2,"audio":{"volume":1}}]"#, styles: styles)
+
+        func frame(_ preview: LumeKit.Preview, at time: Double) async throws -> Data {
+            var data = Data()
+            try await preview.frames(start: time, count: 1, step: 1) { data = $1 }
+            return data
+        }
+
+        let before = cachedStretchedFiles()
+        let silent = try await Preview(cleanFile, silent: true)
+        let silentFrame = try await frame(silent, at: 0.35)
+        let silentSheet = try await silent.sheet()
+        XCTAssertEqual(cachedStretchedFiles().subtracting(before), [], "Silent overlay preview must not write stretched .caf files")
+
+        let full = try await Preview(cleanFile, silent: false)
+        let fullFrame = try await frame(full, at: 0.35)
+        let fullSheet = try await full.sheet()
+        XCTAssertEqual(silentFrame, fullFrame)
+        XCTAssertEqual(silentSheet, fullSheet)
+
+        let damagedSilent = try await Preview(damagedFile, silent: true)
+        let damagedFrame = try await frame(damagedSilent, at: 0.35)
+        XCTAssertEqual(damagedFrame, silentFrame, "Silent overlay preview must not decode damaged overlay audio")
+        let damagedReport = try await check(damagedFile)
+        XCTAssertFalse(damagedReport.ok, "Check must still decode overlay audio")
+
+        let ducking = #"{"thresholdDB":-40,"floor":0.1,"attack":0.05,"hold":0.05,"release":0.05}"#
+        for (layer, message) in [
+            (#"{"style":"pip","file":"overlay.mov","start":0,"end":0.5,"speed":2,"audio":{"volume":0.5}}"#, "No overlay audio"),
+            (#"{"style":"pip","file":"overlay-clean.mov","start":0,"end":0.5,"speed":2,"audio":{"volume":2}}"#, "Invalid volume"),
+            (#"{"style":"pip","file":"overlay-clean.mov","start":0,"end":0.5,"speed":2,"audio":{"ducking":\#(ducking)}}"#, "Ducking needs")
+        ] {
+            do {
+                _ = try await Preview(recipe(#""clips":[{"duration":2}],"layers":[\#(layer)]"#, styles: styles), silent: true)
+                XCTFail("\(message) was not reported")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains(message), "\(error) is not \(message)")
+            }
+        }
+
+        let output = root.appendingPathComponent("overlay-export.mp4")
+        let seconds = try await export(cleanFile, to: output)
+        XCTAssertEqual(seconds, 2, accuracy: 0.1)
+        let exported = AVURLAsset(url: output)
+        let exportedTracks = try await exported.loadTracks(withMediaType: .audio)
+        let track = try XCTUnwrap(exportedTracks.first)
+        let levels = try AudioLevels.read(exported, track: track).db
+        let loud = levels.map { $0 > -30 }
+        let firstLoud = try XCTUnwrap(loud.firstIndex(of: true)).advanced(by: 0)
+        // Sound starts at 0.5s in the overlay, which plays at 0.25s at 2x speed.
+        XCTAssertEqual(Double(firstLoud) * AudioLevels.step, 0.25, accuracy: 0.05)
+    }
+
     func testVoicesReadAloneMatchTheTimeline() async throws {
         try tone("voice.wav", seconds: 1.3, amplitude: 0.25, from: 0.1)
         let asset = AVMutableComposition()
