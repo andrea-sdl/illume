@@ -1,5 +1,10 @@
 import AVFoundation
 import AppKit
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Foundation
+import Metal
 import VideoToolbox
 import XCTest
 @testable import LumeKit
@@ -1106,5 +1111,286 @@ final class TimelineTests: XCTestCase {
         let file = root.appendingPathComponent("a.mov")
         _ = try await speakerRuns(clip, cache: cache) { try Data(contentsOf: file).write(to: file) }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), [])
+    }
+
+    func testParallelSpeakerFallbackMatchesSerialOnProResAndRotatedClips() async throws {
+        try await movie("prores-speakers.mov", width: 320, height: 180, frames: 90, codec: .proRes422) { frame, right in
+            [UInt8((frame * 2) % 256), UInt8(right ? 200 : 40), UInt8(220 - (frame * 2) % 220)]
+        }
+        try await movie("rot-speakers.mov", width: 320, height: 180, frames: 90, codec: .h264) { frame, right in
+            [UInt8((frame * 2) % 256), UInt8(right ? 180 : 60), UInt8(240 - (frame * 2) % 240)]
+        }
+
+        let cases: [(String, CGAffineTransform)] = [
+            ("prores-speakers.mov", .identity),
+            ("rot-speakers.mov", CGAffineTransform(rotationAngle: .pi)),
+            ("rot-speakers.mov", CGAffineTransform(rotationAngle: .pi / 2))
+        ]
+        for (name, transform) in cases {
+            let source = AVURLAsset(url: root.appendingPathComponent(name))
+            let tracks = try await source.loadTracks(withMediaType: .video)
+            let track = try XCTUnwrap(tracks.first)
+            let timeline = AVMutableComposition()
+            let video = try XCTUnwrap(timeline.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
+            let range = try await track.load(.timeRange)
+            let duration = try insert(range, of: track, into: video, at: .zero)
+            video.preferredTransform = transform
+
+            let generator = AVAssetImageGenerator(asset: timeline)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 960, height: 540)
+            generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 20)
+            generator.requestedTimeToleranceAfter = generator.requestedTimeToleranceBefore
+            let count = Int(ceil(duration.seconds * 5))
+
+            // Both ProRes and rotated timelines must bypass readFrames and use the fallback path.
+            let readerResult = try await readFrames(timeline, count: count, like: generator) { _ in true }
+            XCTAssertNil(readerResult, "\(name) \(transform)")
+
+            struct FrameSnapshot: Equatable, Sendable {
+                let width, height: Int
+                let data: Data?
+            }
+            @Sendable func snapshot(_ image: CGImage) -> FrameSnapshot {
+                FrameSnapshot(width: image.width, height: image.height, data: image.dataProvider?.data as Data?)
+            }
+
+            let parallel = try await generateFrames(timeline, count: count, like: generator, analyze: snapshot)
+            var serial = [FrameSnapshot]()
+            for i in 0..<count {
+                let frame = try await generator.image(at: CMTime(value: Int64(i), timescale: 5))
+                serial.append(snapshot(frame.image))
+            }
+            XCTAssertEqual(parallel.count, count, "\(name) \(transform)")
+            XCTAssertEqual(parallel, serial, "\(name) \(transform)")
+
+            // Deterministic row order must also yield bit-identical shots.
+            @Sendable func syntheticSamples(_ image: CGImage) -> [SpeakerSample?] {
+                let bytes = (image.dataProvider?.data as Data?) ?? Data()
+                let first = Double(bytes.first ?? 0) / 255.0
+                return [SpeakerSample(center: 0.25 + 0.1 * first, opening: first * 0.5),
+                        SpeakerSample(center: 0.75 - 0.1 * first, opening: (1 - first) * 0.5)]
+            }
+            let parallelRows = try await generateFrames(timeline, count: count, like: generator, analyze: syntheticSamples)
+            var serialRows = [[SpeakerSample?]]()
+            for i in 0..<count {
+                let frame = try await generator.image(at: CMTime(value: Int64(i), timescale: 5))
+                serialRows.append(syntheticSamples(frame.image))
+            }
+            let parallelShots = try speakerShots(parallelRows)
+            let serialShots = try speakerShots(serialRows)
+            XCTAssertEqual(parallelShots.map(\.time), serialShots.map(\.time))
+            XCTAssertEqual(parallelShots.map(\.center), serialShots.map(\.center))
+            XCTAssertEqual(parallelShots.map(\.pan), serialShots.map(\.pan))
+        }
+    }
+
+    func testParallelSpeakerFallbackCancellationDoesNotWriteCache() async throws {
+        try await movie("cancel-prores.mov", width: 320, height: 180, frames: 120, codec: .proRes422) { frame, right in
+            [UInt8(frame * 2), UInt8(right ? 200 : 40), 100]
+        }
+        let cache = try speakerCache()
+        let spec = try loadRecipe(recipe(#""clips":[{"file":"cancel-prores.mov"}]"#))
+        let sources = sourceStates(spec.clips, root: root)
+        let asset = try await prepare(spec, root: root, scope: nil, graphics: .denied).asset
+
+        let started = AsyncStream.makeStream(of: Void.self)
+        let task = Task {
+            try await speakerPath(asset, clips: spec.clips, root: root, sources: sources, cache: cache) { asset in
+                let generator = AVAssetImageGenerator(asset: asset)
+                generator.appliesPreferredTrackTransform = true
+                generator.maximumSize = CGSize(width: 960, height: 540)
+                generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 20)
+                generator.requestedTimeToleranceAfter = generator.requestedTimeToleranceBefore
+                let count = Int(ceil(try await asset.load(.duration).seconds * 5))
+                let rows = try await generateFrames(asset, count: count, like: generator) { _ -> [SpeakerSample?] in
+                    started.continuation.yield()
+                    Thread.sleep(forTimeInterval: 0.05)
+                    return [SpeakerSample(center: 0.3, opening: 0.5), nil]
+                }
+                return try speakerShots(rows)
+            }
+        }
+        var iterator = started.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {}
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), [])
+    }
+
+    func testReadFramesDeduplicatesHeldFramesAndMatchesGenerator() async throws {
+        try await movie("hold-h264.mov", width: 320, height: 180, frames: 45, codec: .h264) { frame, right in
+            [UInt8(frame * 5), UInt8(right ? 210 : 50), UInt8(240 - frame * 5)]
+        }
+        let source = AVURLAsset(url: root.appendingPathComponent("hold-h264.mov"))
+        let tracks = try await source.loadTracks(withMediaType: .video)
+        let track = try XCTUnwrap(tracks.first)
+        let timeline = AVMutableComposition()
+        let video = try XCTUnwrap(timeline.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
+        // 0.6s moving + 2.0s hold (10 ticks on the same decoded frame) + 0.6s moving = 3.2s (16 ticks).
+        var cursor = CMTime.zero
+        cursor = cursor + (try insert(CMTimeRange(start: .zero, duration: CMTime(value: 18, timescale: 30)),
+                                      of: track, into: video, at: cursor, speed: 1, hold: 2.0))
+        cursor = cursor + (try insert(CMTimeRange(start: CMTime(value: 20, timescale: 30), duration: CMTime(value: 18, timescale: 30)),
+                                      of: track, into: video, at: cursor))
+        let count = Int(ceil(cursor.seconds * 5))
+
+        let generator = AVAssetImageGenerator(asset: timeline)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            var total: Int { lock.withLock { value } }
+        }
+        let calls = Counter()
+        let read = try await readFrames(timeline, count: count, like: generator) { image -> Data? in
+            calls.increment()
+            return image.dataProvider?.data as Data?
+        }
+        let pictures = try XCTUnwrap(read)
+        XCTAssertEqual(pictures.count, count)
+        // Without deduplication, `analyze` would be called `count` (16) times; the 2s hold collapses ~10 ticks into 1 call.
+        XCTAssertLessThan(calls.total, count - 6, "Expected held frames to reuse one analysis call, got \(calls.total) for \(count) steps")
+        for step in pictures.indices {
+            let expected = try await generator.image(at: CMTime(value: Int64(step), timescale: 5)).image
+            XCTAssertEqual(pictures[step], expected.dataProvider?.data as Data?, "Mismatch at step \(step)")
+        }
+
+        // Errors thrown inside `analyze` on a held frame must still propagate.
+        do {
+            _ = try await readFrames(timeline, count: count, like: generator) { _ -> Bool in
+                throw Failure("boom")
+            }
+            XCTFail("Expected failure")
+        } catch {
+            XCTAssertEqual("\(error)", "boom")
+        }
+    }
+
+    func testReadFramesHandlesFractionalRatesAndMixedClips() async throws {
+        // 1. Mixed-format (8-bit H.264 + 10-bit HEVC) and mixed-size (320x180 + 64x64) compositions:
+        //    if probe formats match, every decoded frame must match the zero-tolerance generator;
+        //    if probe formats differ, readFrames must bail out before analyzing any frame.
+        try await movie("eight-mix.mov", width: 320, height: 180, frames: 60, codec: .h264) { frame, _ in [UInt8(frame * 4), 100, 150] }
+        try await movie("ten-mix.mov", width: 320, height: 180, frames: 30, codec: .hevc) { _, _ in [50, 120, 200] }
+        try await movie("tiny-mix.mov", width: 64, height: 64, frames: 30, codec: .h264) { _, _ in [0, 0, 0] }
+        for secondName in ["ten-mix.mov", "tiny-mix.mov"] {
+            let firstAsset = AVURLAsset(url: root.appendingPathComponent("eight-mix.mov"))
+            let secondAsset = AVURLAsset(url: root.appendingPathComponent(secondName))
+            let firstTracks = try await firstAsset.loadTracks(withMediaType: .video)
+            let secondTracks = try await secondAsset.loadTracks(withMediaType: .video)
+            let firstTrack = try XCTUnwrap(firstTracks.first)
+            let secondTrack = try XCTUnwrap(secondTracks.first)
+            let mixed = AVMutableComposition()
+            let mixedVideo = try XCTUnwrap(mixed.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
+            var cursor = CMTime.zero
+            let firstRange = try await firstTrack.load(.timeRange)
+            let secondRange = try await secondTrack.load(.timeRange)
+            cursor = cursor + (try insert(firstRange, of: firstTrack, into: mixedVideo, at: cursor))
+            cursor = cursor + (try insert(secondRange, of: secondTrack, into: mixedVideo, at: cursor))
+            let count = Int(ceil(cursor.seconds * 5))
+            let mixedGenerator = AVAssetImageGenerator(asset: mixed)
+            mixedGenerator.appliesPreferredTrackTransform = true
+            mixedGenerator.maximumSize = CGSize(width: 960, height: 540)
+            mixedGenerator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 20)
+            mixedGenerator.requestedTimeToleranceAfter = mixedGenerator.requestedTimeToleranceBefore
+            final class Counter: @unchecked Sendable {
+                private let lock = NSLock()
+                private var value = 0
+                func increment() { lock.withLock { value += 1 } }
+                var total: Int { lock.withLock { value } }
+            }
+            let calls = Counter()
+            let mixedRead = try await readFrames(mixed, count: count, like: mixedGenerator) { image -> Data? in
+                calls.increment()
+                return image.dataProvider?.data as Data?
+            }
+            if let pictures = mixedRead {
+                XCTAssertEqual(pictures.count, count, secondName)
+                let exact = AVAssetImageGenerator(asset: mixed)
+                exact.appliesPreferredTrackTransform = true
+                exact.maximumSize = CGSize(width: 960, height: 540)
+                exact.requestedTimeToleranceBefore = .zero
+                exact.requestedTimeToleranceAfter = .zero
+                for step in pictures.indices {
+                    let expected = try await exact.image(at: CMTime(value: Int64(step), timescale: 5)).image
+                    XCTAssertEqual(pictures[step], expected.dataProvider?.data as Data?, "\(secondName) step \(step)")
+                }
+            } else {
+                XCTAssertEqual(calls.total, 0, "\(secondName): mismatched probes must bail out before running analyze")
+            }
+        }
+
+        // 2. 24fps and 29.97fps H.264 with keyframes offset by < 0.05s from the midpoint probe
+        //    must still succeed in readFrames without false samePicture mismatches from tolerance snapping.
+        let fractionalCases: [(name: String, frames: Int, stepValue: Int64, timescale: Int32, keyframeInterval: Int)] = [
+            ("fps24.mov", 48, 1, 24, 25),
+            ("fps2997.mov", 60, 1001, 30000, 31)
+        ]
+        for item in fractionalCases {
+            let writer = try AVAssetWriter(outputURL: root.appendingPathComponent(item.name), fileType: .mov)
+            let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+                AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 180,
+                AVVideoCompressionPropertiesKey: [AVVideoMaxKeyFrameIntervalKey: item.keyframeInterval],
+                AVVideoColorPropertiesKey: [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                                            AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                                            AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2]])
+            let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: 320, kCVPixelBufferHeightKey as String: 180])
+            writer.add(input)
+            XCTAssertTrue(writer.startWriting())
+            writer.startSession(atSourceTime: .zero)
+            for frame in 0..<item.frames {
+                while !input.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 1_000_000) }
+                var buffer: CVPixelBuffer?
+                CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &buffer)
+                let pixels = try XCTUnwrap(buffer)
+                CVPixelBufferLockBaseAddress(pixels, [])
+                let bytes = try XCTUnwrap(CVPixelBufferGetBaseAddress(pixels)).assumingMemoryBound(to: UInt8.self)
+                let rgb: [UInt8] = [UInt8((frame * 4) % 256), 120, UInt8(240 - (frame * 4) % 240)]
+                for row in 0..<180 {
+                    for col in 0..<320 {
+                        let offset = row * CVPixelBufferGetBytesPerRow(pixels) + col * 4
+                        bytes[offset] = rgb[2]; bytes[offset + 1] = rgb[1]; bytes[offset + 2] = rgb[0]; bytes[offset + 3] = 255
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(pixels, [])
+                XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: Int64(frame) * item.stepValue, timescale: item.timescale)))
+            }
+            input.markAsFinished()
+            writer.endSession(atSourceTime: CMTime(value: Int64(item.frames) * item.stepValue, timescale: item.timescale))
+            await writer.finishWriting()
+            XCTAssertEqual(writer.status, .completed)
+
+            let asset = AVURLAsset(url: root.appendingPathComponent(item.name))
+            let tracks = try await asset.loadTracks(withMediaType: .video)
+            let track = try XCTUnwrap(tracks.first)
+            let timeline = AVMutableComposition()
+            let video = try XCTUnwrap(timeline.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
+            let range = try await track.load(.timeRange)
+            let duration = try insert(range, of: track, into: video, at: .zero)
+            let count = Int(ceil(duration.seconds * 5))
+            let tolerantGen = AVAssetImageGenerator(asset: timeline)
+            tolerantGen.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 20)
+            tolerantGen.requestedTimeToleranceAfter = tolerantGen.requestedTimeToleranceBefore
+            let read = try await readFrames(timeline, count: count, like: tolerantGen) { $0.dataProvider?.data as Data? }
+            let pictures = try XCTUnwrap(read, "\(item.name) must not fail samePicture from tolerance snapping")
+            XCTAssertEqual(pictures.count, count, item.name)
+
+            let exactGen = AVAssetImageGenerator(asset: timeline)
+            exactGen.requestedTimeToleranceBefore = .zero
+            exactGen.requestedTimeToleranceAfter = .zero
+            for step in pictures.indices {
+                let expected = try await exactGen.image(at: CMTime(value: Int64(step), timescale: 5)).image
+                XCTAssertEqual(pictures[step], expected.dataProvider?.data as Data?, "\(item.name) mismatch at step \(step)")
+            }
+        }
     }
 }
