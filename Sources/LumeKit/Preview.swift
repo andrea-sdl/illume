@@ -113,6 +113,50 @@ public struct Preview {
         return generator
     }
 
+    /// The picture at this time. AVFoundation waits forever when it cannot reach the data, as with
+    /// an incomplete movie or a disconnected disk, so look for that when a picture takes long.
+    func image(at time: CMTime, from generator: AVAssetImageGenerator) async throws -> (image: CGImage, actualTime: CMTime) {
+        let answer = FirstAnswer<Result<(image: CGImage, actualTime: CMTime), Error>>()
+        let watch = Task {
+            while true {
+                try await Task.sleep(for: .seconds(3))
+                do { try await checkMedia(at: time) } catch { answer.give(.failure(error)) }
+            }
+        }
+        defer { watch.cancel() }
+        return try await withTaskCancellationHandler {
+            await withCheckedContinuation { waiting in
+                answer.expect(waiting)
+                generator.generateCGImageAsynchronously(for: time) { image, actual, error in
+                    if let image {
+                        answer.give(.success((image, actual)))
+                    } else {
+                        answer.give(.failure(error ?? Failure("Could not decode preview frame")))
+                    }
+                }
+            }
+        } onCancel: {
+            generator.cancelAllCGImageGeneration()
+            answer.give(.failure(CancellationError()))
+        }.get()
+    }
+
+    /// Finds sources that are gone, or that end before their picture at this time.
+    private func checkMedia(at time: CMTime) async throws {
+        for segment in timeline.asset.tracks(withMediaType: .video).flatMap(\.segments) where !segment.isEmpty {
+            let target = segment.timeMapping.target
+            guard target.containsTime(time), let url = segment.sourceURL else { continue }
+            let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int64
+            guard let size else { throw Failure("Cannot read \(url.lastPathComponent)") }
+            let moment = CMTimeMapTimeFromRangeToRange(time, fromRange: target, toRange: segment.timeMapping.source)
+            let movie = AVURLAsset(url: url)
+            guard let track = try? await movie.loadTrack(withTrackID: segment.sourceTrackID),
+                  (try? await track.load(.isSelfContained)) == true,
+                  let sample = track.makeSampleCursor(presentationTimeStamp: moment)?.currentSampleStorageRange else { continue }
+            try require(sample.offset + sample.length <= size, "\(url.lastPathComponent) is incomplete")
+        }
+    }
+
     public func frames(start: Double, count: Int, step: Double,
                        emit: (Double, Data) throws -> Void) async throws {
         try require((1...300).contains(count) && start >= 0 && step > 0 && step.isFinite &&
@@ -121,11 +165,7 @@ public struct Preview {
         if count == 1 {
             try Task.checkCancellation()
             let generator = frameGenerator(maximum: 1280)
-            let (image, actual) = try await withTaskCancellationHandler {
-                try await generator.image(at: times[0])
-            } onCancel: {
-                generator.cancelAllCGImageGeneration()
-            }
+            let (image, actual) = try await image(at: times[0], from: generator)
             let data = try autoreleasepool { try jpeg(image) }
             try emit(actual.seconds, data)
             return
@@ -134,14 +174,7 @@ public struct Preview {
         var nextIndex = 0
         if await shouldUseFrameReader(at: times, step: step) {
             try Task.checkCancellation()
-            let (first, actual) = try await {
-                let generator = frameGenerator(maximum: 1280)
-                return try await withTaskCancellationHandler {
-                    try await generator.image(at: times[0])
-                } onCancel: {
-                    generator.cancelAllCGImageGeneration()
-                }
-            }()
+            let (first, actual) = try await image(at: times[0], from: frameGenerator(maximum: 1280))
             let firstData = try autoreleasepool { try jpeg(first) }
             try emit(actual.seconds, firstData)
             nextIndex = 1
@@ -151,12 +184,8 @@ public struct Preview {
                 while nextIndex < times.count {
                     try Task.checkCancellation()
                     let time = times[nextIndex]
-                    let data: Data? = try autoreleasepool {
-                        guard let image = reader.image(at: time) else { return nil }
-                        return try jpeg(image)
-                    }
-                    guard let data else { break }
-                    try emit(time.seconds, data)
+                    guard let image = await reader.image(at: time) else { break }
+                    try emit(time.seconds, try autoreleasepool { try jpeg(image) })
                     nextIndex += 1
                 }
             }
@@ -276,11 +305,7 @@ public struct Preview {
         if times.count == 1 {
             try Task.checkCancellation()
             let generator = frameGenerator(maximum: 1280)
-            let (image, actual) = try await withTaskCancellationHandler {
-                try await generator.image(at: times[0])
-            } onCancel: {
-                generator.cancelAllCGImageGeneration()
-            }
+            let (image, actual) = try await image(at: times[0], from: generator)
             let data = try autoreleasepool { try jpeg(image) }
             try emit(actual.seconds, data)
             return
@@ -299,24 +324,20 @@ public struct Preview {
                     for _ in 0..<workerCount {
                         pool.addTask {
                             let generator = frameGenerator(maximum: 1280)
-                            await withTaskCancellationHandler {
-                                while let index = await dispatch.next() {
-                                    if Task.isCancelled { break }
-                                    let outcome: Result<DecodedFrame, Error>
-                                    do {
-                                        let (image, actual) = try await generator.image(at: times[index])
-                                        let data = try autoreleasepool { try jpeg(image) }
-                                        outcome = .success(DecodedFrame(time: actual, data: data))
-                                    } catch {
-                                        outcome = .failure(error)
-                                    }
-                                    continuation.yield((index, outcome))
-                                    if case .failure = outcome {
-                                        await dispatch.stop(after: index)
-                                    }
+                            while let index = await dispatch.next() {
+                                if Task.isCancelled { break }
+                                let outcome: Result<DecodedFrame, Error>
+                                do {
+                                    let (image, actual) = try await image(at: times[index], from: generator)
+                                    let data = try autoreleasepool { try jpeg(image) }
+                                    outcome = .success(DecodedFrame(time: actual, data: data))
+                                } catch {
+                                    outcome = .failure(error)
                                 }
-                            } onCancel: {
-                                generator.cancelAllCGImageGeneration()
+                                continuation.yield((index, outcome))
+                                if case .failure = outcome {
+                                    await dispatch.stop(after: index)
+                                }
                             }
                         }
                     }

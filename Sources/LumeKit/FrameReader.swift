@@ -4,6 +4,7 @@ import CoreMedia
 import CoreVideo
 import Dispatch
 import Foundation
+import os
 import VideoToolbox
 
 func frameReaderEnd(for last: CMTime, duration: CMTime) -> CMTime {
@@ -31,10 +32,12 @@ final class FrameReader {
     private let checks: [DecodeCheck]
     private let patience: Double
     private let queue = DispatchQueue(label: "illume.frames")
+    private let stopped = OSAllocatedUnfairLock(initialState: false)
     private var working = true
+    private var latest: CMTime
 
     /// `times` must increase. `sample` is the first picture, made by an image generator.
-    /// `patience` is how many seconds one picture may take.
+    /// `patience` is how many seconds one picture may take, on top of the time since the last one.
     init(_ timeline: Timeline, at times: [CMTime], like sample: CGImage, patience: Double = 10) async throws {
         guard timeline.recipe.mode == .sdr, let first = times.first, let last = times.last,
               let asset = timeline.asset.mutableCopy() as? AVMutableComposition,
@@ -76,48 +79,83 @@ final class FrameReader {
         try require(reader.canAdd(output), "Cannot read frames in order")
         reader.add(output)
         self.patience = patience
+        latest = first
         let range = CMTimeRange(start: first, end: end)
         reader.timeRange = range
         checks = try timeline.asset.tracks(withMediaType: .video).map { try DecodeCheck($0, of: timeline.asset, in: range) }
         guard reader.startReading() else { throw reader.error ?? Failure("Cannot read frames in order") }
-        guard let picture = image(at: first), try jpeg(picture) == jpeg(sample) else {
+        guard let picture = await image(at: first), try jpeg(picture) == jpeg(sample) else {
             cancel()
             throw Failure("Frames read in order look different")
         }
     }
 
     /// The next picture. After the first failure there are no more.
-    func image(at time: CMTime) -> CGImage? {
+    func image(at time: CMTime) async -> CGImage? {
         guard working else { return nil }
+        // Frames between two pictures are decoded too, so a long gap may take longer.
+        let limit = patience + (time - latest).seconds
+        latest = time
         // AVFoundation can wait forever, and cancelling does not wake it. Leave it behind then.
-        let answer = Answer(), done = DispatchSemaphore(value: 0)
-        queue.async { [output, checks] in
-            answer.picture = Self.picture(at: time, output, checks)
-            done.signal()
+        let answer = FirstAnswer<CGImage?>()
+        let image = await withTaskCancellationHandler {
+            await withCheckedContinuation { waiting in
+                answer.expect(waiting)
+                queue.async { [output, checks, stopped] in answer.give(Self.picture(at: time, output, checks, stopped)) }
+                DispatchQueue.global().asyncAfter(deadline: .now() + limit) { answer.give(nil) }
+            }
+        } onCancel: {
+            answer.give(nil)
         }
-        working = done.wait(timeout: .now() + patience) == .success && answer.picture != nil
-        guard working, let buffer = answer.picture else { return nil }
-        var image: CGImage?
-        VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image)
         working = image != nil
         return image
     }
 
-    private static func picture(at time: CMTime, _ output: AVAssetReaderOutput, _ checks: [DecodeCheck]) -> CVPixelBuffer? {
+    private static func picture(at time: CMTime, _ output: AVAssetReaderOutput, _ checks: [DecodeCheck],
+                                _ stopped: OSAllocatedUnfairLock<Bool>) -> CGImage? {
         autoreleasepool {
-            guard checks.allSatisfy({ $0.reaches(time) }), let sample = output.copyNextSampleBuffer(),
-                  sample.presentationTimeStamp == time else { return nil }
-            return sample.imageBuffer
+            guard checks.allSatisfy({ $0.reaches(time, unless: stopped) }), let sample = output.copyNextSampleBuffer(),
+                  sample.presentationTimeStamp == time, let buffer = sample.imageBuffer else { return nil }
+            var image: CGImage?
+            VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image)
+            return image
         }
     }
 
+    /// Returns at once. Cancelling during a read would crash, so it waits for its turn.
     func cancel() {
-        reader.cancelReading()
-        checks.forEach { $0.reader.cancelReading() }
+        stopped.withLock { $0 = true }
+        queue.async { [reader, checks] in
+            reader.cancelReading()
+            checks.forEach { $0.reader.cancelReading() }
+        }
     }
 }
 
-private final class Answer: @unchecked Sendable { var picture: CVPixelBuffer? }
+/// Passes on the first answer and ignores the rest.
+final class FirstAnswer<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: CheckedContinuation<Value, Never>?
+    private var early: Value?
+    private var given = false
+
+    func expect(_ continuation: CheckedContinuation<Value, Never>) {
+        let value = lock.withLock {
+            if !given { waiting = continuation }
+            return early
+        }
+        if let value { continuation.resume(returning: value) }
+    }
+
+    func give(_ value: Value) {
+        let continuation = lock.withLock {
+            defer { waiting = nil; given = true }
+            if !given && waiting == nil { early = value }
+            return waiting
+        }
+        continuation?.resume(returning: value)
+    }
+}
 
 /// Where a frame is damaged, a reader that draws a timeline silently repeats an earlier one.
 /// A reader that only decodes stops with an error.
@@ -138,8 +176,9 @@ private final class DecodeCheck {
     }
 
     /// Whether every frame up to this time can be decoded.
-    func reaches(_ time: CMTime) -> Bool {
+    func reaches(_ time: CMTime, unless stopped: OSAllocatedUnfairLock<Bool>) -> Bool {
         while latest <= time {
+            if stopped.withLock({ $0 }) { return false }
             guard let sample = output.copyNextSampleBuffer() else { return reader.status == .completed }
             if sample.numSamples > 0 { latest = sample.presentationTimeStamp }
         }

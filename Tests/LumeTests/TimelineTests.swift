@@ -761,7 +761,10 @@ final class TimelineTests: XCTestCase {
             let sample = try await preview.frameGenerator(maximum: 1280).image(at: times[0]).image
             let reader = try await FrameReader(preview.timeline, at: times, like: sample)
             defer { reader.cancel() }
-            for time in times.dropFirst() { XCTAssertNotNil(reader.image(at: time), "\(step) \(time.seconds)") }
+            for time in times.dropFirst() {
+                let image = await reader.image(at: time)
+                XCTAssertNotNil(image, "\(step) \(time.seconds)")
+            }
         }
     }
 
@@ -774,13 +777,27 @@ final class TimelineTests: XCTestCase {
         let sample = try await preview.frameGenerator(maximum: 1280).image(at: times[0]).image
 
         let late = try await FrameReader(preview.timeline, at: times, like: sample)
-        XCTAssertNil(late.image(at: times[2]), "A picture for another time")
-        XCTAssertNil(late.image(at: times[2]), "Nothing after a failure")
+        let wrong = await late.image(at: times[2])
+        XCTAssertNil(wrong, "A picture for another time")
+        let after = await late.image(at: times[1])
+        XCTAssertNil(after, "Nothing after a failure")
 
         let stopped = try await FrameReader(preview.timeline, at: times, like: sample)
-        XCTAssertNotNil(stopped.image(at: times[1]))
+        let second = await stopped.image(at: times[1])
+        XCTAssertNotNil(second)
         stopped.cancel()
-        XCTAssertNil(stopped.image(at: times[2]), "The reader stopped early")
+        let third = await stopped.image(at: times[2])
+        XCTAssertNil(third, "The reader stopped early")
+
+        let cancelled = try await FrameReader(preview.timeline, at: times, like: sample)
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await cancelled.image(at: times[1])
+        }
+        let ignored = await task.value
+        XCTAssertNil(ignored, "A cancelled task does not wait")
+        // The read may still be running.
+        cancelled.cancel()
 
         let slow = try? await FrameReader(preview.timeline, at: times, like: sample, patience: 0)
         XCTAssertNil(slow, "The reader does not answer")
@@ -810,6 +827,35 @@ final class TimelineTests: XCTestCase {
             } catch { XCTAssertGreaterThan(last, 0.99 - step, "\(step)") }
             XCTAssertLessThan(last, 1, "\(step)")
         }
+    }
+
+    /// AVFoundation never answers for a picture past the end of the file.
+    func testIncompleteMovieFailsInsteadOfWaiting() async throws {
+        let (red, blue) = (red, blue)
+        try await movie("whole.mov", width: 320, height: 180, frames: 60, codec: .h264) { frame, right in right == (frame % 2 == 0) ? red : blue }
+        let whole = root.appendingPathComponent("whole.mov"), part = root.appendingPathComponent("part.mov")
+        // The index has to come first, or the movie does not open at all.
+        let export = try XCTUnwrap(AVAssetExportSession(asset: AVURLAsset(url: whole), presetName: AVAssetExportPresetPassthrough))
+        export.shouldOptimizeForNetworkUse = true
+        try await export.export(to: part, as: .mov)
+        let track = try await AVURLAsset(url: part).loadTracks(withMediaType: .video)[0]
+        let middle = try XCTUnwrap(track.makeSampleCursor(presentationTimeStamp: CMTime(value: 1, timescale: 1))).currentSampleStorageRange
+        let handle = try FileHandle(forUpdating: part)
+        try handle.truncate(atOffset: UInt64(middle.offset))
+        try handle.close()
+
+        let preview = try await Preview(try recipe(#""clips":[{"file":"part.mov"}]"#))
+        try await preview.frames(start: 0.5, count: 1, step: 1) { _, _ in }
+        var shown = 0
+        do {
+            try await preview.frames(start: 0.5, count: 12, step: 0.1) { _, _ in shown += 1 }
+            XCTFail("The end is missing")
+        } catch { XCTAssertEqual("\(error)", "part.mov is incomplete") }
+        XCTAssertTrue((1...5).contains(shown), "\(shown)")
+        do {
+            _ = try await preview.sheet()
+            XCTFail("The end is missing")
+        } catch { XCTAssertEqual("\(error)", "part.mov is incomplete") }
     }
 
     func testStreamStopsWhenCancelledOrRefused() async throws {

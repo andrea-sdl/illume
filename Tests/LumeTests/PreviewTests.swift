@@ -187,7 +187,7 @@ final class PreviewTests: XCTestCase {
         return (maxDiff, Double(sum) / Double(count))
     }
 
-    func testSheetSparseGOPDirectClusteringAndEquivalence() async throws {
+    func testSheetReadsSharedGOPsOnceAndMatchesImageGenerator() async throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Rendering needs Metal")
         // 120 frames (4s) with a single 4s GOP (keyframeInterval = 120) so all clips share 1 GOP.
         _ = try await writeMovie("sparse_h264.mov", frames: 120, codec: .h264, keyframeInterval: 120) { frame, right in
@@ -207,15 +207,13 @@ final class PreviewTests: XCTestCase {
             let preview = try await Preview(recipe, silent: true)
             let expected = try await serialSheet(preview)
             let actual = try await preview.sheet()
-            let diff = try rgbDiff(expected, actual)
-            XCTAssertLessThan(diff.meanDiff, 1.0, "\(file) meanDiff=\(diff.meanDiff) maxDiff=\(diff.maxDiff)")
+            XCTAssertEqual(expected, actual, "\(file) must match the image generator exactly")
 
-            // Verify the direct GOP cluster fast path actually ran (not just generator fallback).
+            // The reader must draw these, not the fallback.
             let times = stride(from: 0.0, through: 2.8, by: 0.35).map { CMTime(seconds: $0, preferredTimescale: 60000) }
             let (images, metrics) = try await preview.sheetImages(at: times, maximum: 470)
             XCTAssertEqual(images.count, times.count)
-            XCTAssertGreaterThan(metrics.directClusters, 0, "\(file) should use direct GOP clusters")
-            XCTAssertGreaterThan(metrics.directFrames, 0, "\(file) should decode frames via direct GOP clusters")
+            XCTAssertGreaterThanOrEqual(metrics.readerFrames, 4, "\(file) should read most pictures")
         }
     }
 
@@ -236,8 +234,7 @@ final class PreviewTests: XCTestCase {
         let preview = try await Preview(recipe, silent: true)
         let expected = try await serialSheet(preview)
         let actual = try await preview.sheet()
-        let diff = try rgbDiff(expected, actual)
-        XCTAssertLessThan(diff.meanDiff, 0.2, "composited meanDiff=\(diff.meanDiff)")
+        XCTAssertEqual(expected, actual)
     }
 
     func testSheetHDRProResHoldAndCopyFallback() async throws {
@@ -267,23 +264,21 @@ final class PreviewTests: XCTestCase {
             XCTAssertEqual(diff.maxDiff, 0, "\(testCase.name) should match serial generator exactly")
             let times = [0.0, 0.5, 1.0, 1.5].filter { $0 < preview.duration - 0.05 }.map { CMTime(seconds: $0, preferredTimescale: 60000) }
             let (_, metrics) = try await preview.sheetImages(at: times, maximum: 470)
-            XCTAssertEqual(metrics.directFrames, 0, "\(testCase.name) should use generator path")
-            XCTAssertEqual(metrics.compositedFrames, 0, "\(testCase.name) should use generator path")
+            XCTAssertEqual(metrics.readerFrames, 0, "\(testCase.name) should use generator path")
         }
 
-        // Held segments must never enter the direct reader (readers can hang on held segments).
+        // A reader never returns from a held frame.
         let holdRecipe = try writeRecipe(#"{"mode":"sdr","clips":[{"file":"plain.mov","end":0.8,"hold":0.8},{"file":"plain.mov","start":1,"end":2}]}"#)
         let holdPreview = try await Preview(holdRecipe, silent: true)
         let holdExpected = try await serialSheet(holdPreview)
         let holdActual = try await holdPreview.sheet()
-        let holdDiff = try rgbDiff(holdExpected, holdActual)
-        XCTAssertLessThan(holdDiff.meanDiff, 1.0, "hold meanDiff=\(holdDiff.meanDiff)")
+        XCTAssertEqual(holdExpected, holdActual)
         let heldTimes = [0.9, 1.1, 1.3, 1.5].map { CMTime(seconds: $0, preferredTimescale: 60000) }
         let (_, heldMetrics) = try await holdPreview.sheetImages(at: heldTimes, maximum: 470)
-        XCTAssertEqual(heldMetrics.directFrames, 0, "held frames must fall back to generator")
+        XCTAssertEqual(heldMetrics.readerFrames, 0, "held frames must fall back to generator")
         XCTAssertEqual(heldMetrics.generatorFrames, heldTimes.count)
 
-        // mode: "copy" with H.264/HEVC uses direct GOP clustering and matches serial generator.
+        // mode: "copy" with H.264/HEVC matches the serial generator.
         let copyH264Recipe = try writeRecipe(#"{"mode":"copy","clips":[{"file":"plain.mov"}]}"#)
         let copyH264Preview = try await Preview(copyH264Recipe, silent: true)
         let copyExpected = try await serialSheet(copyH264Preview)
