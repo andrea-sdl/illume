@@ -1,5 +1,10 @@
-import AVFoundation
 import AppKit
+import AVFoundation
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Foundation
+import Metal
 import VideoToolbox
 import XCTest
 @testable import LumeKit
@@ -26,7 +31,8 @@ final class TimelineTests: XCTestCase {
 
     /// `color` receives the frame and whether the pixel is in the right half.
     private func movie(_ name: String, width: Int, height: Int, frames: Int, rate: Int32 = 30, hlg: Bool = false,
-                       codec: AVVideoCodecType = .proRes422, color: (Int, Bool) -> [UInt8]) async throws {
+                       codec: AVVideoCodecType = .proRes422, maxKeyFrameInterval: Int? = nil,
+                       color: (Int, Bool) -> [UInt8]) async throws {
         let writer = try AVAssetWriter(outputURL: root.appendingPathComponent(name), fileType: .mov)
         var settings: [String: Any] = [
             AVVideoCodecKey: codec, AVVideoWidthKey: width, AVVideoHeightKey: height,
@@ -34,7 +40,13 @@ final class TimelineTests: XCTestCase {
                                         AVVideoTransferFunctionKey: hlg ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_ITU_R_709_2,
                                         AVVideoYCbCrMatrixKey: hlg ? AVVideoYCbCrMatrix_ITU_R_2020 : AVVideoYCbCrMatrix_ITU_R_709_2]]
         // Ten bits, like ProRes and HDR phone movies.
-        if codec == .hevc { settings[AVVideoCompressionPropertiesKey] = [AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel] }
+        var compression = [String: Any]()
+        if codec == .hevc { compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel }
+        if let maxKeyFrameInterval {
+            compression[AVVideoMaxKeyFrameIntervalKey] = maxKeyFrameInterval
+            compression[AVVideoAllowFrameReorderingKey] = false
+        }
+        if !compression.isEmpty { settings[AVVideoCompressionPropertiesKey] = compression }
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
@@ -824,6 +836,146 @@ final class TimelineTests: XCTestCase {
         }
         let count = try await task.value
         XCTAssertEqual(count, 5)
+    }
+
+    func testStreamSparseGOPUsesReaderAndMatchesSingleFrames() async throws {
+        try await movie("sparse.mov", width: 320, height: 180, frames: 180, codec: .h264, maxKeyFrameInterval: 180) { frame, right in
+            [UInt8(min(255, frame)), UInt8(right ? 200 : 40), UInt8(max(0, 255 - frame))]
+        }
+        try await movie("shortgop.mov", width: 320, height: 180, frames: 120, codec: .h264, maxKeyFrameInterval: 15) { frame, right in
+            [UInt8(min(255, frame * 2)), UInt8(right ? 200 : 40), UInt8(max(0, 255 - frame * 2))]
+        }
+
+        let sparseFile = try recipe(#""clips":[{"file":"sparse.mov"}]"#)
+        let sparsePreview = try await Preview(sparseFile)
+        let sparseTimes = (0..<10).map { CMTime(seconds: 0.1 + Double($0) * 0.5, preferredTimescale: 60000) }
+        let useReaderSparse = await sparsePreview.shouldUseFrameReader(at: sparseTimes, step: 0.5)
+        XCTAssertTrue(useReaderSparse, "Sparse-GOP wide-step stream should use FrameReader")
+        let sample = try await sparsePreview.frameGenerator(maximum: 1280).image(at: sparseTimes[0]).image
+        let reader = try await FrameReader(sparsePreview.timeline, at: sparseTimes, like: sample)
+        reader.cancel()
+
+        var stream = [(time: Double, picture: Data)]()
+        try await sparsePreview.frames(start: 0.1, count: 10, step: 0.5) { stream.append(($0, $1)) }
+        XCTAssertEqual(stream.count, 10)
+        for (index, frame) in stream.enumerated() {
+            try await sparsePreview.frames(start: 0.1 + Double(index) * 0.5, count: 1, step: 1) { time, picture in
+                XCTAssertEqual(frame.time, time)
+                XCTAssertLessThan(try self.difference(frame.picture, picture), 0.2, "sparse 0.5 \(time)")
+            }
+        }
+
+        let shortFile = try recipe(#""clips":[{"file":"shortgop.mov"}]"#)
+        let shortPreview = try await Preview(shortFile)
+        let shortTimes = (0..<7).map { CMTime(seconds: 0.1 + Double($0) * 0.5, preferredTimescale: 60000) }
+        let useReaderShort = await shortPreview.shouldUseFrameReader(at: shortTimes, step: 0.5)
+        XCTAssertFalse(useReaderShort, "Short-GOP wide-step stream should use parallel image generators")
+
+        var shortStream = [(time: Double, picture: Data)]()
+        try await shortPreview.frames(start: 0.1, count: 7, step: 0.5) { shortStream.append(($0, $1)) }
+        XCTAssertEqual(shortStream.count, 7)
+        for (index, frame) in shortStream.enumerated() {
+            try await shortPreview.frames(start: 0.1 + Double(index) * 0.5, count: 1, step: 1) { time, picture in
+                XCTAssertEqual(frame.time, time)
+                XCTAssertLessThan(try self.difference(frame.picture, picture), 0.2, "shortgop 0.5 \(time)")
+            }
+        }
+    }
+
+    func testStreamWithDistantHoldUsesReaderAndMatchesSingleFrames() async throws {
+        try await movie("clip.mov", width: 320, height: 180, frames: 90, codec: .h264) { frame, right in
+            [UInt8(min(255, frame * 2)), UInt8(right ? 200 : 40), UInt8(max(0, 255 - frame * 2))]
+        }
+        // Hold is at t = 4.0..6.0s, well outside the [0.1, 1.4] streamed window.
+        let file = try recipe(#""clips":[{"file":"clip.mov"},{"file":"clip.mov","end":1.0,"hold":2.0}]"#)
+        let preview = try await Preview(file)
+
+        let distantTimes = (0..<14).map { CMTime(seconds: 0.1 + Double($0) * 0.1, preferredTimescale: 60000) }
+        let useReaderDistant = await preview.shouldUseFrameReader(at: distantTimes, step: 0.1)
+        XCTAssertTrue(useReaderDistant, "Hold outside streamed window should allow FrameReader")
+        let distantSample = try await preview.frameGenerator(maximum: 1280).image(at: distantTimes[0]).image
+        let reader = try await FrameReader(preview.timeline, at: distantTimes, like: distantSample)
+        reader.cancel()
+        try await expectStreamMatchesSingleFrames(file, start: 0.1, step: 0.1)
+
+        // Streaming inside the held segment must still refuse FrameReader and match via parallel fallback.
+        let heldTimes = (0..<10).map { CMTime(seconds: 4.2 + Double($0) * 0.1, preferredTimescale: 60000) }
+        let useReaderHeld = await preview.shouldUseFrameReader(at: heldTimes, step: 0.1)
+        XCTAssertFalse(useReaderHeld, "Hold overlapping streamed window must skip FrameReader")
+        let heldSample = try await preview.frameGenerator(maximum: 1280).image(at: heldTimes[0]).image
+        let heldReader = try? await FrameReader(preview.timeline, at: heldTimes, like: heldSample)
+        XCTAssertNil(heldReader, "FrameReader must reject held segment overlapping [first, end]")
+
+        var heldStream = [(time: Double, picture: Data)]()
+        try await preview.frames(start: 4.2, count: 10, step: 0.1) { heldStream.append(($0, $1)) }
+        XCTAssertEqual(heldStream.count, 10)
+        for (index, frame) in heldStream.enumerated() {
+            try await preview.frames(start: 4.2 + Double(index) * 0.1, count: 1, step: 1) { time, picture in
+                XCTAssertEqual(frame.time, time)
+                XCTAssertLessThan(try self.difference(frame.picture, picture), 0.2, "held \(time)")
+            }
+        }
+    }
+
+    func testStreamHDRAndProResUseParallelFallbackAndMatchSingleFrames() async throws {
+        try await movie("hlg.mov", width: 320, height: 180, frames: 60, hlg: true) { frame, right in
+            [UInt8(min(255, frame * 4)), UInt8(right ? 200 : 40), UInt8(max(0, 255 - frame * 4))]
+        }
+        try await movie("prores.mov", width: 320, height: 180, frames: 90, codec: .proRes422) { frame, right in
+            [UInt8(min(255, frame * 2)), UInt8(right ? 200 : 40), UInt8(max(0, 255 - frame * 2))]
+        }
+
+        // HLG HDR recipe (mode: "hlg")
+        let hlgFile = root.appendingPathComponent("hlg.json")
+        try Data(#"{"mode":"hlg","clips":[{"file":"hlg.mov"}]}"#.utf8).write(to: hlgFile)
+        let hlgPreview = try await Preview(hlgFile)
+        let hlgTimes = (0..<14).map { CMTime(seconds: 0.1 + Double($0) * 0.1, preferredTimescale: 60000) }
+        let useReaderHLG = await hlgPreview.shouldUseFrameReader(at: hlgTimes, step: 0.1)
+        XCTAssertFalse(useReaderHLG, "HLG HDR must use parallel image generator fallback")
+        try await expectStreamMatchesSingleFrames(hlgFile, start: 0.1, step: 0.1)
+
+        // ProRes recipe at step=0.5 must skip FrameReader (all-intra) and match single frames via parallel fallback;
+        // at step=0.25 it stays on FrameReader and matches single frames.
+        let proresFile = try recipe(#""clips":[{"file":"prores.mov"}]"#)
+        let proresPreview = try await Preview(proresFile)
+        for (step, count, expectReader) in [(0.5, 6, false), (0.25, 10, true)] {
+            let times = (0..<count).map { CMTime(seconds: 0.1 + Double($0) * step, preferredTimescale: 60000) }
+            let useReader = await proresPreview.shouldUseFrameReader(at: times, step: step)
+            XCTAssertEqual(useReader, expectReader, "ProRes at step \(step)")
+            var stream = [(time: Double, picture: Data)]()
+            try await proresPreview.frames(start: 0.1, count: count, step: step) { stream.append(($0, $1)) }
+            XCTAssertEqual(stream.count, count)
+            for (index, frame) in stream.enumerated() {
+                try await proresPreview.frames(start: 0.1 + Double(index) * step, count: 1, step: 1) { time, picture in
+                    XCTAssertEqual(frame.time, time)
+                    XCTAssertLessThan(try self.difference(frame.picture, picture), 0.2, "prores \(step) \(time)")
+                }
+            }
+        }
+
+        // Parallel fallback must stop immediately when emit throws or the task is cancelled.
+        var shown = 0
+        do {
+            try await hlgPreview.frames(start: 0.1, count: 20, step: 0.1) { _, _ in
+                shown += 1
+                if shown == 5 { throw Failure("closed") }
+            }
+            XCTFail("A closed output must stop the parallel stream")
+        } catch { XCTAssertEqual("\(error)", "closed") }
+        XCTAssertEqual(shown, 5)
+
+        let task = Task {
+            var count = 0
+            do {
+                try await hlgPreview.frames(start: 0.1, count: 20, step: 0.1) { _, _ in
+                    count += 1
+                    if count == 5 { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+            } catch is CancellationError { return count }
+            return -1
+        }
+        let cancelledCount = try await task.value
+        XCTAssertEqual(cancelledCount, 5)
     }
 
     /// The average change of a color channel, from 0 to 255.

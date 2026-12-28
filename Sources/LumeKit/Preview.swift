@@ -1,5 +1,8 @@
-import AVFoundation
 import AppKit
+import AVFoundation
+import CoreGraphics
+import CoreMedia
+import Foundation
 
 struct OverlayEdit: Checked {
     let index: Int?
@@ -115,33 +118,373 @@ public struct Preview {
         try require((1...300).contains(count) && start >= 0 && step > 0 && step.isFinite &&
                     start + Double(count - 1) * step < duration, "Invalid preview range")
         let times = (0..<count).map { CMTime(seconds: start + Double($0) * step, preferredTimescale: 60000) }
-        func write(_ image: CGImage, at time: CMTime) throws {
-            try emit(time.seconds, jpeg(image))
-        }
-        var generator = frameGenerator(maximum: 1280)
-        func sample(_ time: CMTime) async throws -> CGImage {
+        if count == 1 {
             try Task.checkCancellation()
-            let (image, actual) = try await generator.image(at: time)
-            try autoreleasepool { try write(image, at: actual) }
-            return image
-        }
-        let first = try await sample(times[0])
-        var reader: FrameReader?
-        // A few frames, or frames further apart, can be as fast to find one by one.
-        if count > 3 && step <= 0.25 {
-            // Let go of the decoded frames of the first generator before the reader needs its own.
-            generator = frameGenerator(maximum: 1280)
-            reader = try? await FrameReader(timeline, at: times, like: first)
-        }
-        defer { reader?.cancel() }
-        for time in times.dropFirst() {
-            try Task.checkCancellation()
-            let written = try autoreleasepool {
-                guard let image = reader?.image(at: time) else { return false }
-                try write(image, at: time)
-                return true
+            let generator = frameGenerator(maximum: 1280)
+            let (image, actual) = try await withTaskCancellationHandler {
+                try await generator.image(at: times[0])
+            } onCancel: {
+                generator.cancelAllCGImageGeneration()
             }
-            if !written { _ = try await sample(time) }
+            let data = try autoreleasepool { try jpeg(image) }
+            try emit(actual.seconds, data)
+            return
+        }
+
+        var nextIndex = 0
+        if await shouldUseFrameReader(at: times, step: step) {
+            try Task.checkCancellation()
+            let (first, actual) = try await {
+                let generator = frameGenerator(maximum: 1280)
+                return try await withTaskCancellationHandler {
+                    try await generator.image(at: times[0])
+                } onCancel: {
+                    generator.cancelAllCGImageGeneration()
+                }
+            }()
+            let firstData = try autoreleasepool { try jpeg(first) }
+            try emit(actual.seconds, firstData)
+            nextIndex = 1
+
+            if let reader = try? await FrameReader(timeline, at: times, like: first) {
+                defer { reader.cancel() }
+                while nextIndex < times.count {
+                    try Task.checkCancellation()
+                    let time = times[nextIndex]
+                    let data: Data? = try autoreleasepool {
+                        guard let image = reader.image(at: time) else { return nil }
+                        return try jpeg(image)
+                    }
+                    guard let data else { break }
+                    try emit(time.seconds, data)
+                    nextIndex += 1
+                }
+            }
+        }
+
+        if nextIndex < times.count {
+            try await streamWithGenerators(times: Array(times[nextIndex...]), emit: emit)
+        }
+    }
+
+    /// Whether single-pass `FrameReader` is expected to beat parallel `AVAssetImageGenerator`.
+    func shouldUseFrameReader(at times: [CMTime], step: Double) async -> Bool {
+        guard times.count > 3,
+              step <= 2.0,
+              timeline.recipe.mode == .sdr,
+              let composition = timeline.composition,
+              let first = times.first,
+              let last = times.last
+        else { return false }
+
+        let videoTracks = timeline.asset.tracks(withMediaType: .video)
+        guard !videoTracks.isEmpty else { return false }
+
+        let end = frameReaderEnd(for: last, duration: timeline.duration)
+        if hasHeldSegment(in: timeline.asset, from: first, to: end) { return false }
+
+        let allFormats = videoTracks.flatMap(\.formatDescriptions)
+        guard !allFormats.isEmpty else { return false }
+        for format in allFormats {
+            let transfer = CMFormatDescriptionGetExtension(format as! CMFormatDescription,
+                                                           extensionKey: kCMFormatDescriptionExtension_TransferFunction)
+            if isHDR(transfer as? String) { return false }
+        }
+
+        if step <= 0.25 { return true }
+
+        // For wider steps (0.25 < step <= 2.0), skip all-intra codecs (e.g. ProRes) and use
+        // FrameReader only when requested frames share GOPs (sparse keyframes).
+        let allInterFrame = allFormats.allSatisfy {
+            isInterFrameCodec(CMFormatDescriptionGetMediaSubType($0 as! CMFormatDescription))
+        }
+        let anyInterFrame = allInterFrame || allFormats.contains {
+            isInterFrameCodec(CMFormatDescriptionGetMediaSubType($0 as! CMFormatDescription))
+        }
+        guard anyInterFrame else { return false }
+
+        var sourceTracks = [StreamSourceKey: AVAssetTrack?]()
+        func loadSourceTrack(_ key: StreamSourceKey) async -> AVAssetTrack? {
+            if let cached = sourceTracks[key] { return cached }
+            let asset = AVURLAsset(url: key.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+            let track = try? await asset.loadTrack(withTrackID: key.trackID)
+            sourceTracks[key] = track
+            return track
+        }
+
+        if !allInterFrame {
+            for track in videoTracks {
+                for segment in track.segments where !segment.isEmpty {
+                    let target = segment.timeMapping.target
+                    guard target.start < end && target.end > first, let url = segment.sourceURL else { continue }
+                    guard let srcTrack = await loadSourceTrack(StreamSourceKey(url: url, trackID: segment.sourceTrackID)),
+                          let formats = try? await srcTrack.load(.formatDescriptions),
+                          !formats.isEmpty,
+                          formats.allSatisfy({ isInterFrameCodec(CMFormatDescriptionGetMediaSubType($0)) })
+                    else { return false }
+                }
+            }
+        }
+
+        // For wider steps (0.25 < step <= 2.0), use FrameReader when requested frames share GOPs
+        // (e.g., sparse keyframes where multiple requested frames sit inside the same GOP).
+        let mainTrackID = (composition.instructions.first as? FrameInstruction)?.trackID
+        let mainTrack = mainTrackID.flatMap { timeline.asset.track(withTrackID: $0) } ?? videoTracks.first
+        guard let mainTrack else { return false }
+        let compSegments = mainTrack.segments
+
+        var segmentIndex = 0
+        var inspected = 0
+        var clusters = [StreamGOPKey: Int]()
+        var previousBySource = [StreamSourceKey: (sampleDTS: CMTime, keyframeDTS: CMTime)]()
+
+        for time in times {
+            if Task.isCancelled { return false }
+            while segmentIndex < compSegments.count && compSegments[segmentIndex].timeMapping.target.end <= time {
+                segmentIndex += 1
+            }
+            guard segmentIndex < compSegments.count else { break }
+            let compSeg = compSegments[segmentIndex]
+            guard !compSeg.isEmpty,
+                  compSeg.timeMapping.target.containsTime(time),
+                  let url = compSeg.sourceURL
+            else { continue }
+
+            let targetRange = compSeg.timeMapping.target
+            let sourceRange = compSeg.timeMapping.source
+            guard targetRange.duration.seconds > 0 else { continue }
+            let fraction = CMTimeSubtract(time, targetRange.start).seconds / targetRange.duration.seconds
+            let sourceTime = CMTimeAdd(sourceRange.start, CMTime(seconds: fraction * sourceRange.duration.seconds, preferredTimescale: 60000))
+            let sourceKey = StreamSourceKey(url: url, trackID: compSeg.sourceTrackID)
+            guard let srcTrack = await loadSourceTrack(sourceKey),
+                  let gop = streamGOPKeyframe(for: sourceTime, in: srcTrack, previous: previousBySource[sourceKey])
+            else { continue }
+            previousBySource[sourceKey] = gop
+            let key = StreamGOPKey(segmentIndex: segmentIndex, source: sourceKey,
+                                   keyframeValue: gop.keyframeDTS.value, keyframeTimescale: gop.keyframeDTS.timescale)
+            clusters[key, default: 0] += 1
+            inspected += 1
+        }
+
+        guard inspected >= 4, !clusters.isEmpty else { return false }
+        return Double(inspected) / Double(clusters.count) > 2.0
+    }
+
+    private func streamWithGenerators(times: [CMTime],
+                                      emit: (Double, Data) throws -> Void) async throws {
+        guard !times.isEmpty else { return }
+        if times.count == 1 {
+            try Task.checkCancellation()
+            let generator = frameGenerator(maximum: 1280)
+            let (image, actual) = try await withTaskCancellationHandler {
+                try await generator.image(at: times[0])
+            } onCancel: {
+                generator.cancelAllCGImageGeneration()
+            }
+            let data = try autoreleasepool { try jpeg(image) }
+            try emit(actual.seconds, data)
+            return
+        }
+
+        let workers = min(6, max(1, ProcessInfo.processInfo.activeProcessorCount))
+        let workerCount = min(workers, times.count)
+        let window = workers * 2
+        let dispatch = FrameDispatch(count: times.count, window: window)
+        let (stream, continuation) = AsyncStream<(Int, Result<DecodedFrame, Error>)>.makeStream()
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                defer { continuation.finish() }
+                await withTaskGroup(of: Void.self) { pool in
+                    for _ in 0..<workerCount {
+                        pool.addTask {
+                            let generator = frameGenerator(maximum: 1280)
+                            await withTaskCancellationHandler {
+                                while let index = await dispatch.next() {
+                                    if Task.isCancelled { break }
+                                    let outcome: Result<DecodedFrame, Error>
+                                    do {
+                                        let (image, actual) = try await generator.image(at: times[index])
+                                        let data = try autoreleasepool { try jpeg(image) }
+                                        outcome = .success(DecodedFrame(time: actual, data: data))
+                                    } catch {
+                                        outcome = .failure(error)
+                                    }
+                                    continuation.yield((index, outcome))
+                                    if case .failure = outcome {
+                                        await dispatch.stop(after: index)
+                                    }
+                                }
+                            } onCancel: {
+                                generator.cancelAllCGImageGeneration()
+                            }
+                        }
+                    }
+                }
+            }
+
+            var ready = [Int: Result<DecodedFrame, Error>]()
+            var nextEmit = 0
+            do {
+                for await (index, outcome) in stream {
+                    ready[index] = outcome
+                    while let current = ready.removeValue(forKey: nextEmit) {
+                        try Task.checkCancellation()
+                        switch current {
+                        case .success(let frame):
+                            try emit(frame.time.seconds, frame.data)
+                        case .failure(let error):
+                            await dispatch.stop()
+                            group.cancelAll()
+                            throw error
+                        }
+                        nextEmit += 1
+                        if nextEmit == times.count {
+                            await dispatch.stop()
+                            group.cancelAll()
+                            return
+                        }
+                        await dispatch.allowUpTo(nextEmit + window)
+                    }
+                    try Task.checkCancellation()
+                }
+                if nextEmit < times.count {
+                    try Task.checkCancellation()
+                    throw Failure("Could not decode preview frame")
+                }
+            } catch {
+                await dispatch.stop()
+                group.cancelAll()
+                throw error
+            }
+        }
+    }
+}
+
+private struct StreamSourceKey: Hashable {
+    let url: URL
+    let trackID: CMPersistentTrackID
+}
+
+private struct StreamGOPKey: Hashable {
+    let segmentIndex: Int
+    let source: StreamSourceKey
+    let keyframeValue: CMTimeValue
+    let keyframeTimescale: CMTimeScale
+}
+
+private struct DecodedFrame: Sendable {
+    let time: CMTime
+    let data: Data
+}
+
+private func isInterFrameCodec(_ codec: FourCharCode) -> Bool {
+    codec == kCMVideoCodecType_H264 || codec == kCMVideoCodecType_HEVC
+}
+
+/// Finds the decode timestamp of the sync sample (keyframe) governing `sourceTime`.
+/// Reuses `previous` when stepping back to `previous.sampleDTS` finds no sync sample.
+private func streamGOPKeyframe(for sourceTime: CMTime, in track: AVAssetTrack,
+                               previous: (sampleDTS: CMTime, keyframeDTS: CMTime)? = nil) -> (sampleDTS: CMTime, keyframeDTS: CMTime)? {
+    guard let cursor = track.makeSampleCursor(presentationTimeStamp: sourceTime) else { return nil }
+    let rawDTS = cursor.decodeTimeStamp
+    let sampleDTS = rawDTS.isValid ? rawDTS : cursor.presentationTimeStamp
+    let canReuse = previous.map { sampleDTS >= $0.sampleDTS } ?? false
+    var steps = 0
+    while !cursor.currentSampleSyncInfo.sampleIsFullSync.boolValue && steps < 2000 {
+        let deps = cursor.currentSampleDependencyInfo
+        if deps.sampleIndicatesWhetherItDependsOnOthers.boolValue && !deps.sampleDependsOnOthers.boolValue {
+            break
+        }
+        if canReuse, let previous {
+            let curDTS = cursor.decodeTimeStamp.isValid ? cursor.decodeTimeStamp : cursor.presentationTimeStamp
+            if curDTS <= previous.sampleDTS {
+                return (sampleDTS, previous.keyframeDTS)
+            }
+        }
+        if cursor.stepInDecodeOrder(byCount: -1) == 0 { break }
+        steps += 1
+    }
+    guard steps < 2000 else { return nil }
+    let kfRaw = cursor.decodeTimeStamp
+    let keyframeDTS = kfRaw.isValid ? kfRaw : cursor.presentationTimeStamp
+    return (sampleDTS, keyframeDTS)
+}
+
+private actor FrameDispatch {
+    private var nextIndex = 0
+    private var endIndex: Int
+    private var limitIndex: Int
+    private var waiters = [CheckedContinuation<Int?, Never>]()
+    private var stopped = false
+
+    init(count: Int, window: Int) {
+        self.endIndex = count
+        self.limitIndex = min(count, window)
+    }
+
+    func next() async -> Int? {
+        if stopped || nextIndex >= endIndex { return nil }
+        if nextIndex < limitIndex {
+            let index = nextIndex
+            nextIndex += 1
+            return index
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if stopped || nextIndex >= endIndex {
+                    continuation.resume(returning: nil)
+                } else if nextIndex < limitIndex {
+                    let index = nextIndex
+                    nextIndex += 1
+                    continuation.resume(returning: index)
+                } else {
+                    waiters.append(continuation)
+                }
+            }
+        } onCancel: {
+            Task { await self.stop() }
+        }
+    }
+
+    func allowUpTo(_ newLimit: Int) {
+        guard !stopped else { return }
+        let clamped = min(endIndex, newLimit)
+        guard clamped > limitIndex else { return }
+        limitIndex = clamped
+        drainWaiters()
+    }
+
+    func stop(after index: Int? = nil) {
+        if let index {
+            endIndex = min(endIndex, index)
+            limitIndex = min(limitIndex, endIndex)
+            if nextIndex >= endIndex {
+                resumeAllWaitersWithNil()
+            }
+            return
+        }
+        stopped = true
+        resumeAllWaitersWithNil()
+    }
+
+    private func drainWaiters() {
+        while !waiters.isEmpty && nextIndex < limitIndex {
+            let continuation = waiters.removeFirst()
+            let index = nextIndex
+            nextIndex += 1
+            continuation.resume(returning: index)
+        }
+        if nextIndex >= endIndex {
+            resumeAllWaitersWithNil()
+        }
+    }
+
+    private func resumeAllWaitersWithNil() {
+        let pending = waiters
+        waiters.removeAll()
+        for continuation in pending {
+            continuation.resume(returning: nil)
         }
     }
 }

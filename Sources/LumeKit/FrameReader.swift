@@ -1,5 +1,26 @@
 import AVFoundation
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Dispatch
+import Foundation
 import VideoToolbox
+
+func frameReaderEnd(for last: CMTime, duration: CMTime) -> CMTime {
+    min(duration, last + CMTime(value: 1, timescale: 30))
+}
+
+func hasHeldSegment(in asset: AVComposition, from first: CMTime, to end: CMTime) -> Bool {
+    let margin = CMTime(value: 1, timescale: 30)
+    let checkStart = max(.zero, first - margin)
+    let checkEnd = end + margin
+    for segment in asset.tracks(withMediaType: .video).flatMap(\.segments) where !segment.isEmpty {
+        guard segment.timeMapping.source.duration.seconds <= 0.1 else { continue }
+        let target = segment.timeMapping.target
+        if target.start < checkEnd && target.end > checkStart { return true }
+    }
+    return false
+}
 
 /// Draws a list of moments in one pass through the media. An image generator goes back
 /// to the previous keyframe for every picture, which can be hundreds of frames away.
@@ -27,15 +48,13 @@ final class FrameReader {
             let transfer = CMFormatDescriptionGetExtension(format as! CMFormatDescription, extensionKey: kCMFormatDescriptionExtension_TransferFunction)
             try require(!isHDR(transfer as? String), "Cannot read HDR frames in order")
         }
-        // A reader that starts inside a held frame never returns.
-        for segment in asset.tracks(withMediaType: .video).flatMap({ $0.segments ?? [] }) where !segment.isEmpty {
-            try require(segment.timeMapping.source.duration.seconds > 0.1, "Cannot read held frames in order")
-        }
+        let end = frameReaderEnd(for: last, duration: timeline.duration)
+        // A reader that starts inside or crosses a held frame never returns.
+        try require(!hasHeldSegment(in: timeline.asset, from: first, to: end), "Cannot read held frames in order")
         // The timeline's frame rate would move each time to a frame boundary. Instead, a hidden
         // track changes picture at exactly these times, and AVFoundation draws at each change.
         let blank = try await blankMovie()
         guard let source = try await blank.loadTracks(withMediaType: .video).first else { throw Failure("Missing background") }
-        let end = min(timeline.duration, last + CMTime(value: 1, timescale: 30))
         for (index, (time, next)) in zip(times, times.dropFirst() + [end]).enumerated() {
             try require(time < next, "Frame times must increase")
             // Repeating one picture would not count as a change. Neighbors in the source could be
