@@ -1,6 +1,9 @@
 import XCTest
+import AVFoundation
+import Combine
 import SwiftUI
 @testable import illume
+@testable import LumeKit
 
 final class FeedbackTests: XCTestCase {
     @MainActor func testFeedbackRoundTrip() async throws {
@@ -74,6 +77,51 @@ final class FeedbackTests: XCTestCase {
         try session.receiveReply(token: edited.token, text: "Done")
         XCTAssertNil(try session.pendingNote())
         XCTAssertEqual(session.notes.first?.reply, "Done")
+    }
+
+    @MainActor func testTypingRedrawsTheWindowOnlyWhenSavingBecomesPossible() {
+        let session = Session()
+        session.point = 1
+        var changes = 0
+        let observation = session.objectWillChange.sink { changes += 1 }
+        defer { observation.cancel() }
+        session.draft = " "
+        XCTAssertFalse(session.canSave)
+        XCTAssertEqual(changes, 0)
+        for text in ["H", "Hi", "Hide", "Hide title"] { session.draft = text }
+        XCTAssertTrue(session.canSave)
+        XCTAssertEqual(changes, 1)
+        session.finish()
+        XCTAssertFalse(session.canSave)
+    }
+
+    @MainActor func testMovingThePlayheadRedrawsOnlyWhatFollowsIt() async throws {
+        let session = Session()
+        func note(_ time: Double, _ end: Double?) -> Note {
+            Note(id: UUID(), time: time, end: end, sourceTime: time, sourceEnd: end, text: "Note")
+        }
+        let first = note(0, nil), second = note(0.4, 0.7)
+        session.notes = [first, second]
+        XCTAssertEqual(session.activeNotes.ids, [first.id])
+        let item = try await AVPlayerItem(asset: blankMovie())
+        session.player.replaceCurrentItem(with: item)
+        for _ in 0..<500 where session.duration == 0 || item.status != .readyToPlay {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        var changes = 0
+        let observation = session.objectWillChange.sink { changes += 1 }
+        defer { observation.cancel() }
+        for position in [0.5, 0.2, 0.6] {
+            session.seek(position)
+            for _ in 0..<500 where abs(session.playhead.time - position) > 0.001 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(session.playhead.time, position, accuracy: 0.001)
+            XCTAssertEqual(session.activeNotes.ids, position == 0.2 ? [first.id] : [second.id])
+        }
+        XCTAssertEqual(changes, 0)
+        session.notes = [first]
+        XCTAssertTrue(session.activeNotes.ids.isEmpty)
     }
 
     func testFreehandResizesWithPictureAndIgnoresLetterbox() throws {

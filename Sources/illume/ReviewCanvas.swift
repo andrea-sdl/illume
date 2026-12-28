@@ -62,22 +62,37 @@ struct ReviewCanvas: View {
                             if drawing.points.count > 1 { session.strokes.append(drawing) }
                         })
                     .onDisappear { drawing = NoteStroke() }
-                marks(session.strokes, in: video)
-                marks([drawing], in: video)
+                StrokeMarks(strokes: session.strokes, video: video)
+                StrokeMarks(strokes: [drawing], video: video)
             } else {
                 Color.clear.contentShape(Rectangle()).onTapGesture { session.togglePlayback() }
                 if !session.running {
-                    ForEach(session.notes) { note in
-                        if let strokes = note.strokes, abs(session.time - (note.drawingTime ?? note.time)) < 0.1 {
-                            marks(strokes, in: video)
-                        }
-                    }
+                    SavedDrawings(playhead: session.playhead, notes: session.notes, video: video)
                 }
             }
         }
     }
+}
 
-    private func marks(_ strokes: [NoteStroke], in video: CGRect) -> some View {
+private struct SavedDrawings: View {
+    @ObservedObject var playhead: Playhead
+    let notes: [Note]
+    let video: CGRect
+
+    var body: some View {
+        ForEach(notes) { note in
+            if let strokes = note.strokes, abs(playhead.time - (note.drawingTime ?? note.time)) < 0.1 {
+                StrokeMarks(strokes: strokes, video: video)
+            }
+        }
+    }
+}
+
+private struct StrokeMarks: View {
+    let strokes: [NoteStroke]
+    let video: CGRect
+
+    var body: some View {
         Path { path in
             for stroke in strokes { stroke.draw(in: video, path: &path) }
         }.stroke(.yellow, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))

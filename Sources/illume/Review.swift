@@ -26,6 +26,8 @@ struct Note: Codable, Identifiable {
     var graphics: [GraphicReference]?
 
     var token: UUID { revision ?? id }
+
+    func isActive(at position: Double) -> Bool { position >= time && position < (end ?? time + 0.5) }
 }
 
 struct ReviewFile: Codable {
@@ -50,14 +52,37 @@ struct PlayerSurface: NSViewRepresentable {
     func updateNSView(_ view: AVPlayerView, context: Context) {}
 }
 
+/// The playback position, apart from Session because it changes many times a second.
+/// Only the views that show the position observe it, so the others are not built again.
+@MainActor
+final class Playhead: ObservableObject {
+    @Published var time = 0.0
+    /// The position under the pointer while the user drags the slider.
+    @Published var scrub: Double?
+}
+
+/// The notes to highlight at the playback position.
+@MainActor
+final class ActiveNotes: ObservableObject {
+    @Published var ids = Set<UUID>()
+}
+
 @MainActor
 final class Session: ObservableObject {
     let player = AVPlayer()
     @Published var movie: URL?
-    @Published var notes = [Note]()
+    let playhead = Playhead()
+    let activeNotes = ActiveNotes()
+    @Published var notes = [Note]() { didSet { updateActiveNotes() } }
     @Published var pauses = [PauseMark]()
-    @Published var time = 0.0
-    @Published var draft = ""
+    /// Not published, so that typing does not build the window again. The views only need `canSave`.
+    var draft = "" {
+        didSet {
+            let hasText = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if canSave != hasText { canSave = hasText }
+        }
+    }
+    @Published private(set) var canSave = false
     @Published var anchor: Double?
     @Published var point: Double?
     @Published var editing: UUID?
@@ -121,10 +146,20 @@ final class Session: ObservableObject {
             [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.time = self.now
-                self.running = self.player.rate != 0
+                let time = self.now
+                if self.playhead.time != time {
+                    self.playhead.time = time
+                    self.updateActiveNotes()
+                }
+                let running = self.player.rate != 0
+                if self.running != running { self.running = running }
             }
         }
+    }
+
+    private func updateActiveNotes() {
+        let ids = Set(notes.lazy.filter { $0.isActive(at: self.playhead.time) }.map(\.id))
+        if activeNotes.ids != ids { activeNotes.ids = ids }
     }
 
     deinit {
@@ -503,14 +538,58 @@ private struct ReviewStyle: ViewModifier {
     }
 }
 
+private struct PlaybackClock: View {
+    @ObservedObject var playhead: Playhead
+
+    var body: some View {
+        Text(stamp(playhead.scrub ?? playhead.time)).foregroundStyle(.mint)
+    }
+}
+
+private struct PlaybackSlider: View {
+    let session: Session
+    @ObservedObject var playhead: Playhead
+    let duration: Double
+    @State private var resume = false
+    @State private var dragging = false
+
+    var body: some View {
+        Slider(value: Binding(get: { playhead.scrub ?? playhead.time }, set: { value in
+            if dragging { playhead.scrub = value }
+            else { session.seek(value) }
+        }),
+               in: 0...max(duration, 0.01)) { editing in
+            dragging = editing
+            if editing {
+                resume = session.player.rate != 0
+                session.player.pause()
+            } else if let value = playhead.scrub {
+                session.seek(value, play: resume)
+                playhead.scrub = nil
+            }
+        }
+        .tint(.mint)
+        .accessibilityLabel("Playback position")
+    }
+}
+
+private struct NoteHighlight: ViewModifier {
+    @ObservedObject var activeNotes: ActiveNotes
+    let id: UUID
+
+    func body(content: Content) -> some View {
+        let active = activeNotes.ids.contains(id)
+        content
+            .background(active ? Color.mint.opacity(0.1) : Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(active ? Color.mint.opacity(0.45) : .clear))
+    }
+}
+
 struct ReviewWindow: View {
     @StateObject private var session = Session()
     @State private var showsFeedback = true
     @State private var muted = false
     @State private var volume = 1.0
-    @State private var scrub: Double?
-    @State private var resume = false
-    @State private var dragging = false
     private let accent = Color.mint
 
     var body: some View {
@@ -602,23 +681,8 @@ struct ReviewWindow: View {
 
     private var timeline: some View {
         HStack(spacing: 12) {
-            Text(stamp(scrub ?? session.time)).foregroundStyle(.mint)
-            Slider(value: Binding(get: { scrub ?? session.time }, set: { value in
-                if dragging { scrub = value }
-                else { session.seek(value) }
-            }),
-                   in: 0...max(session.duration, 0.01)) { editing in
-                dragging = editing
-                if editing {
-                    resume = session.player.rate != 0
-                    session.player.pause()
-                } else if let value = scrub {
-                    session.seek(value, play: resume)
-                    scrub = nil
-                }
-            }
-            .tint(.mint)
-            .accessibilityLabel("Playback position")
+            PlaybackClock(playhead: session.playhead)
+            PlaybackSlider(session: session, playhead: session.playhead, duration: session.duration)
             .overlay(alignment: .topLeading) {
                 GeometryReader { geo in
                     let scale = max(0, geo.size.width - 16) / max(session.duration, 0.01)
@@ -647,7 +711,7 @@ struct ReviewWindow: View {
                 ReviewButton(title: "Cancel", icon: "xmark", keys: "Esc", key: .escape) { session.finish() }
                 ReviewButton(title: "Save note", icon: "checkmark", keys: "↩", key: .return, prominent: true) {
                     session.save()
-                }.disabled(session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }.disabled(!session.canSave)
             } else {
                 ReviewButton(title: session.running ? "Pause" : "Play",
                              icon: session.running ? "pause.fill" : "play.fill", keys: "Space", key: .space) {
@@ -719,7 +783,8 @@ struct ReviewWindow: View {
                         }.multilineTextAlignment(.center).lineSpacing(3).padding(24).frame(maxWidth: .infinity)
                     }
                     ForEach(Array(session.notes.enumerated()), id: \.element.id) { index, note in
-                        noteCard(note, index: index)
+                        NoteCard(session: session, note: note, index: index,
+                                 received: session.workingToken == note.token, canEdit: session.anchor == nil)
                     }
                     if !session.pauses.isEmpty {
                         Text("Pause review").font(.headline)
@@ -761,16 +826,24 @@ struct ReviewWindow: View {
             .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 22))
             .overlay(RoundedRectangle(cornerRadius: 22).stroke(.primary.opacity(0.08)))
     }
+}
 
-    private func noteCard(_ note: Note, index: Int) -> some View {
-        let active = session.time >= note.time && session.time < (note.end ?? note.time + 0.5)
+/// Does not observe the session, so a change elsewhere in the window does not build every card again.
+private struct NoteCard: View {
+    let session: Session
+    let note: Note
+    let index: Int
+    let received: Bool
+    let canEdit: Bool
+
+    var body: some View {
         let number = String(index + 1)
         let timestamp = stamp(note.time) + (note.end.map { " – " + stamp($0) } ?? "")
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Button { session.seek(note.drawingTime ?? note.time) } label: {
                     HStack(spacing: 6) {
-                        Text(timestamp).monospacedDigit().font(.callout.weight(.semibold)).foregroundStyle(accent)
+                        Text(timestamp).monospacedDigit().font(.callout.weight(.semibold)).foregroundStyle(.mint)
                         Keycap(index < 9 ? number : "↩")
                     }
                 }.buttonStyle(.plain).help("Jump to note").noteShortcut(index: index, edit: false) {
@@ -784,7 +857,7 @@ struct ReviewWindow: View {
                     }
                 }.buttonStyle(.plain).accessibilityLabel("Edit note at " + timestamp).help("Edit note")
                     .noteShortcut(index: index, edit: true) { session.begin(note) }
-                    .disabled(session.anchor != nil)
+                    .disabled(!canEdit)
             }
             Text(note.text).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
             if let strokes = note.strokes, !strokes.isEmpty {
@@ -796,19 +869,18 @@ struct ReviewWindow: View {
                     .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     .help("\(graphic.project), \(stamp(graphic.seconds)) into the graphic")
             }
-            if session.workingToken == note.token {
+            if received {
                 Label("Received · awaiting reply", systemImage: "sparkles").foregroundStyle(.yellow)
             } else if note.reply == nil {
                 Text("Awaiting agent").font(.callout).foregroundStyle(.secondary)
             }
             if let reply = note.reply {
                 Divider()
-                Label("Agent", systemImage: "sparkles").font(.callout.bold()).foregroundStyle(accent)
+                Label("Agent", systemImage: "sparkles").font(.callout.bold()).foregroundStyle(.mint)
                 Text(reply).lineSpacing(3).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
         }.padding(13).frame(maxWidth: .infinity, alignment: .leading)
-            .background(active ? accent.opacity(0.1) : Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(active ? accent.opacity(0.45) : .clear))
+            .modifier(NoteHighlight(activeNotes: session.activeNotes, id: note.id))
     }
 }
 
