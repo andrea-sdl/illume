@@ -168,17 +168,20 @@ struct SoundSource {
     }
 }
 
+/// The same file has different URLs when one is relative, so compare paths.
+func soundKey(_ url: URL) -> String { url.standardizedFileURL.path }
+
 /// Puts the sound of the clips on one track for each audio format, at the same times. When the format
 /// changes inside a track, AVFoundation waits up to a third of a second, sometimes forever, and plays
 /// volume ramps late. Inserting `track` itself instead of its sources would keep the waits.
 /// Returns only `track` when all the sound has one format, or when moving it could change it.
 func separateFormats(of track: AVMutableCompositionTrack, in asset: AVMutableComposition,
-                     sources: [URL: SoundSource]) throws -> [AVMutableCompositionTrack] {
+                     sources: [String: SoundSource]) throws -> [AVMutableCompositionTrack] {
     var groups = [(format: AudioStreamBasicDescription, sounds: [(source: AVAssetTrack, times: CMTimeMapping)])]()
     for segment in track.segments where !segment.isEmpty {
         let times = segment.timeMapping
         // Other sample rates are converted, which moves the sound by a millisecond when it starts after a gap.
-        guard let url = segment.sourceURL, let source = sources[url], source.track.trackID == segment.sourceTrackID,
+        guard let url = segment.sourceURL, let source = sources[soundKey(url)], source.track.trackID == segment.sourceTrackID,
               let format = source.format, format.mSampleRate == 48000, format.mChannelsPerFrame <= 2,
               times.source.duration == times.target.duration else { return [track] }
         if let index = groups.firstIndex(where: { sameFormat($0.format, format) }) {

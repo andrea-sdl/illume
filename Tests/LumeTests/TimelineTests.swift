@@ -650,10 +650,10 @@ final class TimelineTests: XCTestCase {
         try AVAudioFile(forWriting: root.appendingPathComponent(name), settings: format.settings).write(from: buffer)
     }
 
-    private func soundTimeline(_ body: String) async throws -> Timeline {
+    private func soundTimeline(_ body: String, root folder: URL? = nil) async throws -> Timeline {
         let data = Data(#"{"mode":"audio",\#(body)}"#.utf8)
         let spec: Recipe = try decodeChecked(data, from: "recipe")
-        return try await prepare(spec, root: root, scope: nil, graphics: .denied)
+        return try await prepare(spec, root: folder ?? root, scope: nil, graphics: .denied)
     }
 
     func testVolumeStaysOnTimeWhenTheAudioFormatChanges() async throws {
@@ -690,7 +690,7 @@ final class TimelineTests: XCTestCase {
         }
     }
 
-    func testOneAudioTrackWhenSeparatingCouldChangeTheSound() async throws {
+    func testSeparatesAudioFormatsOnlyWhenTheSoundStaysTheSame() async throws {
         try steady("steady.wav", seconds: 2)
         try steady("mono.wav", seconds: 2, channels: 1)
         try steady("slow.wav", seconds: 2, rate: 44100)
@@ -699,6 +699,10 @@ final class TimelineTests: XCTestCase {
         }
         let same = try await count(#""clips":[{"file":"steady.wav","end":1},{"file":"steady.wav","start":1}]"#)
         XCTAssertEqual(same, 1)
+        let different = #""clips":[{"file":"steady.wav"},{"file":"mono.wav"}]"#
+        let folder = URL(fileURLWithPath: root.lastPathComponent + "/", relativeTo: root.deletingLastPathComponent())
+        let relative = try await soundTimeline(different, root: folder)
+        XCTAssertEqual(relative.asset.tracks(withMediaType: .audio).count, 2, "A relative recipe path finds its sounds")
         let rates = try await count(#""clips":[{"file":"steady.wav"},{"file":"slow.wav"}]"#)
         XCTAssertEqual(rates, 1, "Converting the sample rate after a gap moves the sound")
 
