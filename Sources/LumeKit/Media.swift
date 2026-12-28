@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import CoreImage
+import CoreMedia
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -140,19 +141,75 @@ func insert(_ range: CMTimeRange, of source: AVAssetTrack, into target: AVMutabl
 /// after a stretched section slightly late, so this stretches the sound into a file of the
 /// exact length and adds that at normal speed.
 /// When `silent` is true, scales the track in place without decoding or writing a stretched file.
+/// Returns where the timeline's sound comes from.
+@discardableResult
 func insertSound(_ range: CMTimeRange, of track: AVAssetTrack, from source: AVURLAsset, into target: AVMutableCompositionTrack,
-                 at start: CMTime, speed: Double, silent: Bool = false) async throws {
+                 at start: CMTime, speed: Double, silent: Bool = false) async throws -> SoundSource {
     if speed == 1 || silent {
         try insert(range, of: track, into: target, at: start, speed: speed)
-        return
+        return try await SoundSource(track, of: source)
     }
     let sound = try await stretched(range, of: track, from: source, speed: speed, cache: mediaCache())
     guard let ready = try await sound.loadTracks(withMediaType: .audio).first else { throw Failure("Cannot change the speed of sound") }
     try await target.insertTimeRange(ready.load(.timeRange), of: ready, at: start)
+    return try await SoundSource(ready, of: sound)
+}
+
+/// Where the sound of a clip comes from. A track is only valid while its asset is, so keep the asset.
+struct SoundSource {
+    let asset: AVAsset
+    let track: AVAssetTrack
+    let format: AudioStreamBasicDescription?
+
+    init(_ track: AVAssetTrack, of asset: AVAsset) async throws {
+        self.asset = asset
+        self.track = track
+        let formats = try await track.load(.formatDescriptions)
+        format = formats.count == 1 ? CMAudioFormatDescriptionGetStreamBasicDescription(formats[0])?.pointee : nil
+    }
+}
+
+/// The same file has different URLs when one is relative, so compare paths.
+func soundKey(_ url: URL) -> String { url.standardizedFileURL.path }
+
+/// Puts the sound of the clips on one track for each audio format, at the same times. When the format
+/// changes inside a track, AVFoundation waits up to a third of a second, sometimes forever, and plays
+/// volume ramps late. Inserting `track` itself instead of its sources would keep the waits.
+/// Returns only `track` when all the sound has one format, or when moving it could change it.
+func separateFormats(of track: AVMutableCompositionTrack, in asset: AVMutableComposition,
+                     sources: [String: SoundSource]) throws -> [AVMutableCompositionTrack] {
+    var groups = [(format: AudioStreamBasicDescription, sounds: [(source: AVAssetTrack, times: CMTimeMapping)])]()
+    for segment in track.segments where !segment.isEmpty {
+        let times = segment.timeMapping
+        // Other sample rates are converted, which moves the sound by a millisecond when it starts after a gap.
+        guard let url = segment.sourceURL, let source = sources[soundKey(url)], source.track.trackID == segment.sourceTrackID,
+              let format = source.format, format.mSampleRate == 48000, format.mChannelsPerFrame <= 2,
+              times.source.duration == times.target.duration else { return [track] }
+        if let index = groups.firstIndex(where: { sameFormat($0.format, format) }) {
+            groups[index].sounds.append((source.track, times))
+        } else {
+            groups.append((format, [(source.track, times)]))
+        }
+    }
+    guard groups.count > 1 else { return [track] }
+    let separate = try groups.map { group in
+        guard let target = asset.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { throw Failure("Cannot create audio track") }
+        for sound in group.sounds {
+            try target.insertTimeRange(sound.times.source, of: sound.source, at: sound.times.target.start)
+        }
+        return target
+    }
+    asset.removeTrack(track)
+    return separate
+}
+private func sameFormat(_ a: AudioStreamBasicDescription, _ b: AudioStreamBasicDescription) -> Bool {
+    a.mFormatID == b.mFormatID && a.mFormatFlags == b.mFormatFlags && a.mChannelsPerFrame == b.mChannelsPerFrame
+        && a.mBitsPerChannel == b.mBitsPerChannel && a.mFramesPerPacket == b.mFramesPerPacket
 }
 private func stretched(_ range: CMTimeRange, of track: AVAssetTrack, from source: AVURLAsset, speed: Double, cache: URL) async throws -> AVURLAsset {
     let info = try source.url.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-    let key = digest(["sound 2", source.url.path, String(info.fileSize ?? 0), String(info.contentModificationDate?.timeIntervalSince1970 ?? 0),
+    let key = digest(["sound 3", source.url.path, String(info.fileSize ?? 0), String(info.contentModificationDate?.timeIntervalSince1970 ?? 0),
                       String(track.trackID), String(range.start.seconds), String(range.duration.seconds), String(speed)])
     let file = cache.appendingPathComponent(key + ".caf")
     if !reuse(file) {
@@ -188,9 +245,10 @@ private func stretched(_ range: CMTimeRange, of track: AVAssetTrack, from source
 private func write(_ output: AVAssetReaderOutput, skipping lead: Int, frames: Int, to file: URL) throws {
     guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 2, interleaved: true)
     else { throw Failure("Cannot decode audio") }
+    // Not Apple Lossless: AVFoundation sometimes stops forever when it mixes several of those files with music.
     let target = try AVAudioFile(forWriting: file, settings: [
-        AVFormatIDKey: kAudioFormatAppleLossless, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 2,
-        AVEncoderBitDepthHintKey: 24], commonFormat: .pcmFormatFloat32, interleaved: true)
+        AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 2,
+        AVLinearPCMBitDepthKey: 24, AVLinearPCMIsFloatKey: false], commonFormat: .pcmFormatFloat32, interleaved: true)
     var skip = lead, left = frames
     func add(_ count: Int, fill: (UnsafeMutableRawBufferPointer) throws -> Void) throws {
         guard count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),

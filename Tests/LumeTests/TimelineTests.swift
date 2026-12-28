@@ -638,6 +638,111 @@ final class TimelineTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(starts.last), 4.833, accuracy: 0.03, "Delays must not add up")
     }
 
+    /// Sound at one level, so that the volume can be read back from the samples.
+    private func steady(_ name: String, seconds: Double, rate: Double = 48000, channels: AVAudioChannelCount = 2) throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: channels))
+        let frames = AVAudioFrameCount(seconds * rate)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+        buffer.frameLength = frames
+        for channel in 0..<Int(channels) {
+            for frame in 0..<Int(frames) { buffer.floatChannelData?[channel][frame] = 0.5 }
+        }
+        try AVAudioFile(forWriting: root.appendingPathComponent(name), settings: format.settings).write(from: buffer)
+    }
+
+    private func soundTimeline(_ body: String, root folder: URL? = nil) async throws -> Timeline {
+        let data = Data(#"{"mode":"audio",\#(body)}"#.utf8)
+        let spec: Recipe = try decodeChecked(data, from: "recipe")
+        return try await prepare(spec, root: folder ?? root, scope: nil, graphics: .denied)
+    }
+
+    func testVolumeStaysOnTimeWhenTheAudioFormatChanges() async throws {
+        try steady("steady.wav", seconds: 2)
+        try steady("mono.wav", seconds: 2, channels: 1)
+        let volume = #""audio":{"keyframes":[{"time":0,"volume":1},{"time":4,"volume":0.2}]}"#
+        let clips = #"{"file":"steady.wav","end":1},{"file":"steady.wav","end":2,"speed":2},{"file":"mono.wav","end":1},{"file":"steady.wav","end":1}"#
+        let timeline = try await soundTimeline(#""clips":[\#(clips)],\#(volume)"#)
+        let tracks = timeline.asset.tracks(withMediaType: .audio)
+        XCTAssertEqual(tracks.count, 3, "The file, the stretched sound and the mono file have different formats")
+        XCTAssertEqual(timeline.mix?.inputParameters.count, 3)
+        let codecs = tracks.flatMap(\.formatDescriptions).map { CMFormatDescriptionGetMediaSubType($0 as! CMFormatDescription) }
+        XCTAssertEqual(Set(codecs), [kAudioFormatLinearPCM], "Compressed stretched sound can stop the reader forever")
+
+        let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: false])
+        output.audioMix = timeline.mix
+        let reader = try AVAssetReader(asset: timeline.asset)
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        var samples = [Float]()
+        while let sample = output.copyNextSampleBuffer() {
+            guard let data = sample.dataBuffer else { continue }
+            var part = [Float](repeating: 0, count: data.dataLength / 4)
+            part.withUnsafeMutableBytes { _ = CMBlockBufferCopyDataBytes(data, atOffset: 0, dataLength: data.dataLength, destination: $0.baseAddress!) }
+            samples += part
+        }
+        XCTAssertEqual(samples.count, 2 * 4 * 48000)
+        guard samples.count == 2 * 4 * 48000 else { return }
+        // Stay away from the cuts, where stretched sound rings.
+        for time in stride(from: 0.1, to: 4, by: 0.1) where (0.05...0.95).contains(time.truncatingRemainder(dividingBy: 1)) {
+            XCTAssertEqual(Double(samples[2 * Int(time * 48000)]), 0.5 * (1 - 0.2 * time), accuracy: 0.004, "Volume at \(time)")
+        }
+    }
+
+    func testSeparatesAudioFormatsOnlyWhenTheSoundStaysTheSame() async throws {
+        try steady("steady.wav", seconds: 2)
+        try steady("mono.wav", seconds: 2, channels: 1)
+        try steady("slow.wav", seconds: 2, rate: 44100)
+        func count(_ body: String) async throws -> Int {
+            try await soundTimeline(body).asset.tracks(withMediaType: .audio).count
+        }
+        let same = try await count(#""clips":[{"file":"steady.wav","end":1},{"file":"steady.wav","start":1}]"#)
+        XCTAssertEqual(same, 1)
+        let different = #""clips":[{"file":"steady.wav"},{"file":"mono.wav"}]"#
+        let folder = URL(fileURLWithPath: root.lastPathComponent + "/", relativeTo: root.deletingLastPathComponent())
+        let relative = try await soundTimeline(different, root: folder)
+        XCTAssertEqual(relative.asset.tracks(withMediaType: .audio).count, 2, "A relative recipe path finds its sounds")
+        let rates = try await count(#""clips":[{"file":"steady.wav"},{"file":"slow.wav"}]"#)
+        XCTAssertEqual(rates, 1, "Converting the sample rate after a gap moves the sound")
+
+        let monoFirst = #""clips":[{"file":"mono.wav"},{"file":"steady.wav"}]"#
+        let alone = try await count(monoFirst)
+        XCTAssertEqual(alone, 1, "An export that starts with mono sound stays mono")
+        let withMusic = try await count(monoFirst + #","audioTracks":[{"file":"steady.wav"}]"#)
+        XCTAssertEqual(withMusic, 3)
+    }
+
+    func testExportJoinsAudioFormatsIntoOneTrack() async throws {
+        try tone("high.wav", seconds: 2, amplitude: 0.25)
+        try steady("mono.wav", seconds: 2, channels: 1)
+        try await movie("picture.mov", width: 160, height: 90, frames: 60) { _, _ in [128, 128, 128] }
+        let clips = #"{"file":"picture.mov","end":1,"soundtrack":"high.wav"},{"file":"picture.mov","end":1,"soundtrack":"mono.wav"},{"file":"picture.mov","soundtrack":"high.wav","speed":2}"#
+        let output = root.appendingPathComponent("joined.mov")
+        _ = try await export(recipe(#""clips":[\#(clips)]"#), to: output)
+        let asset = AVURLAsset(url: output)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(tracks.count, 1, "Players play only one of several tracks")
+        let levels = try AudioLevels.read(asset, track: try XCTUnwrap(tracks.first)).db
+        for time in [0.5, 1.5, 2.5] {
+            XCTAssertGreaterThan(levels[Int(time / AudioLevels.step)], -20, "Sound at \(time)")
+        }
+    }
+
+    func testDuckingFollowsEveryAudioFormat() async throws {
+        try steady("steady.wav", seconds: 2)
+        try steady("mono.wav", seconds: 2, channels: 1)
+        let settings = #"{"thresholdDB":-40,"floor":0.1,"attack":0.05,"hold":0.05,"release":0.05}"#
+        let clips = #"{"file":"steady.wav","end":1},{"file":"mono.wav","end":1},{"file":"steady.wav","end":1}"#
+        let timeline = try await soundTimeline(#""clips":[\#(clips)],"audioTracks":[{"file":"steady.wav","audio":{"ducking":\#(settings)}}]"#)
+        let music = try XCTUnwrap(timeline.mix?.inputParameters.first)
+        for time in [0.5, 1.5] {
+            var volume: Float = 0
+            _ = music.getVolumeRamp(for: CMTime(seconds: time, preferredTimescale: 600), startVolume: &volume, endVolume: nil, timeRange: nil)
+            XCTAssertEqual(volume, 0.1, accuracy: 0.001, "Music at \(time)")
+        }
+    }
+
     func testLoudnessOfAReferenceTone() async throws {
         // BS.1770 reads a full-scale 997 Hz tone in both channels as 0 LUFS.
         try tone("tone.wav", seconds: 3, amplitude: 0.1)
