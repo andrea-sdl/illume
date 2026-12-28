@@ -1,5 +1,7 @@
 import AVFoundation
 import CoreImage
+import CryptoKit
+import Foundation
 import XCTest
 @testable import illume
 @testable import LumeKit
@@ -250,6 +252,91 @@ final class GraphicsTests: XCTestCase {
         XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
         for _ in 0..<100 where kill(started, 0) == 0 { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertNotEqual(kill(started, 0), 0, "The tool's child is still running")
+    }
+
+    func testFingerprintMatchesBaselineAcrossFilesSymlinksAndSkippedDirs() throws {
+        // Regular files, nested paths, hidden files/dirs, and skipped dirs.
+        try write("<html>intro</html>", to: "intro/index.html")
+        try write("export const x = 1;", to: "intro/src/components/Title.ts")
+        try write("nested", to: "intro/assets/sub/icon.svg")
+        try write("ignored-nm", to: "intro/node_modules/pkg/index.js")
+        try write("ignored-renders", to: "intro/renders/old.mov")
+        try write("ignored-out", to: "intro/out/bundle.js")
+        try write("ignored-dist", to: "intro/dist/app.js")
+        try write("ignored-file-named-out", to: "intro/misc/out")
+        try write("ignored-git", to: "intro/.git/HEAD")
+        try write("ignored-hidden-file", to: "intro/.DS_Store")
+        try write("ignored-hidden-dir", to: "intro/.hyperframes/log")
+
+        // External symlink targets.
+        try write("logo-v1", to: "shared/logo.png")
+        try write("inside-linked-dir", to: "shared_dir/secret.txt")
+
+        let intro = root.appendingPathComponent("intro")
+        try manager.createSymbolicLink(at: intro.appendingPathComponent("assets/logo.png"),
+                                       withDestinationURL: root.appendingPathComponent("shared/logo.png"))
+        try manager.createSymbolicLink(atPath: intro.appendingPathComponent("assets/logo_rel.png").path,
+                                       withDestinationPath: "../../shared/logo.png")
+        try manager.createSymbolicLink(at: intro.appendingPathComponent("assets/logo_chain.png"),
+                                       withDestinationURL: intro.appendingPathComponent("assets/logo.png"))
+        try manager.createSymbolicLink(at: intro.appendingPathComponent("assets/index_link.html"),
+                                       withDestinationURL: intro.appendingPathComponent("index.html"))
+        try manager.createSymbolicLink(at: intro.appendingPathComponent("assets/linked_dir"),
+                                       withDestinationURL: root.appendingPathComponent("shared_dir"))
+        try manager.createSymbolicLink(at: intro.appendingPathComponent("assets/broken.png"),
+                                       withDestinationURL: root.appendingPathComponent("shared/does_not_exist.png"))
+
+        // Reference baseline implementation resolving every entry's path.
+        func baselineFingerprint(of folder: URL) throws -> String {
+            let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
+            let files = try XCTUnwrap(manager.enumerator(at: folder, includingPropertiesForKeys: keys,
+                                                         options: [.skipsHiddenFiles, .producesRelativePathURLs]))
+            var rows = [String]()
+            for case let file as URL in files {
+                if ["node_modules", "renders", "out", "dist"].contains(file.lastPathComponent) {
+                    files.skipDescendants()
+                    continue
+                }
+                guard let info = try? file.resolvingSymlinksInPath().resourceValues(forKeys: Set(keys)),
+                      info.isDirectory != true else { continue }
+                rows.append("\(file.relativePath)\t\(info.fileSize ?? 0)\t\(info.contentModificationDate?.timeIntervalSince1970 ?? 0)")
+            }
+            let joined = rows.sorted().joined(separator: "\n")
+            return SHA256.hash(data: Data(joined.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+
+        let proj = try project()
+        let initial = try proj.fingerprint()
+        XCTAssertEqual(initial, try baselineFingerprint(of: proj.folder))
+
+        // Edits inside skipped or hidden directories must not change the fingerprint.
+        try write("updated-nm", to: "intro/node_modules/pkg/extra.js")
+        try write("updated-renders", to: "intro/renders/new.mov")
+        try write("updated-out", to: "intro/out/new.js")
+        try write("updated-dist", to: "intro/dist/new.js")
+        try write("updated-git", to: "intro/.git/index")
+        try write("updated-linked-dir", to: "shared_dir/another.txt")
+        XCTAssertEqual(try proj.fingerprint(), initial)
+
+        // Editing the target of a symlinked file must change the fingerprint and match baseline.
+        try write("logo-v2-longer-content", to: "shared/logo.png")
+        let afterTargetEdit = try proj.fingerprint()
+        XCTAssertNotEqual(afterTargetEdit, initial)
+        XCTAssertEqual(afterTargetEdit, try baselineFingerprint(of: proj.folder))
+
+        // Updating only the mtime of a symlink target (same byte size) must also change the fingerprint.
+        let bumpedDate = Date(timeIntervalSince1970: 1_800_000_000)
+        try manager.setAttributes([.modificationDate: bumpedDate],
+                                  ofItemAtPath: root.appendingPathComponent("shared/logo.png").path)
+        let afterTargetTouch = try proj.fingerprint()
+        XCTAssertNotEqual(afterTargetTouch, afterTargetEdit)
+        XCTAssertEqual(afterTargetTouch, try baselineFingerprint(of: proj.folder))
+
+        // Editing a nested regular file must change the fingerprint and match baseline.
+        try write("export const x = 222;", to: "intro/src/components/Title.ts")
+        let afterRegularEdit = try proj.fingerprint()
+        XCTAssertNotEqual(afterRegularEdit, afterTargetTouch)
+        XCTAssertEqual(afterRegularEdit, try baselineFingerprint(of: proj.folder))
     }
 
     func testPreviewVersionFollowsTheProject() async throws {

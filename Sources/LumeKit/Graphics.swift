@@ -63,23 +63,34 @@ struct GraphicsProject {
     /// Changes whenever a project file does. Skips dependencies, hidden files and
     /// rendered output, which tools write inside the project.
     func fingerprint() throws -> String {
-        let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        let keySet = Set(keys)
+        let targetKeys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
+        let skipped: Set<String> = ["node_modules", "renders", "out", "dist"]
         guard let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: keys,
                                                          options: [.skipsHiddenFiles, .producesRelativePathURLs])
         else { throw Failure("Cannot read graphics project: \(name)") }
         var rows = [String]()
         for case let file as URL in files {
-            if ["node_modules", "renders", "out", "dist"].contains(file.lastPathComponent) {
+            if skipped.contains(file.lastPathComponent) {
                 files.skipDescendants()
                 continue
             }
-            // Follow links, so replacing a linked logo counts as a change.
-            guard let info = try? file.resolvingSymlinksInPath().resourceValues(forKeys: Set(keys)),
-                  info.isDirectory != true else { continue }
+            guard let raw = try? file.resourceValues(forKeys: keySet) else { continue }
+            let info: URLResourceValues
+            if raw.isSymbolicLink == true {
+                // Follow links, so replacing a linked logo counts as a change.
+                guard let target = try? file.resolvingSymlinksInPath().resourceValues(forKeys: targetKeys) else { continue }
+                info = target
+            } else {
+                info = raw
+            }
+            guard info.isDirectory != true else { continue }
             try require(rows.count < 20000, "Too many files in graphics project: \(name)")
             rows.append("\(file.relativePath)\t\(info.fileSize ?? 0)\t\(info.contentModificationDate?.timeIntervalSince1970 ?? 0)")
         }
-        return digest(rows.sorted())
+        rows.sort()
+        return digest(rows)
     }
 
     /// Returns the rendered movie, running the tool only when the project changed.

@@ -1,3 +1,5 @@
+import Darwin
+import Dispatch
 import Foundation
 import LumeKit
 
@@ -132,45 +134,144 @@ enum MCP {
     private static let callLimit = 64
     private static let byteLimit = 1024 * 1024
 
+    private struct ParsedJSON: @unchecked Sendable {
+        let value: Any
+    }
+
+    private final class ChunkReader: @unchecked Sendable {
+        private let fd: Int32
+        private let queue = DispatchQueue(label: "illume.mcp.stdin")
+        private let capacity: Int
+        let buffer: UnsafeMutablePointer<UInt8>
+
+        init(fd: Int32, chunkSize: Int) {
+            self.fd = fd
+            self.capacity = chunkSize
+            self.buffer = .allocate(capacity: chunkSize)
+        }
+
+        deinit {
+            buffer.deallocate()
+        }
+
+        func readChunk() async throws -> Int {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async { [self] in
+                    while true {
+                        let count = Darwin.read(fd, buffer, capacity)
+                        if count >= 0 {
+                            continuation.resume(returning: count)
+                            return
+                        }
+                        if errno == EINTR { continue }
+                        if errno == EAGAIN || errno == EWOULDBLOCK {
+                            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                            _ = Darwin.poll(&pfd, 1, -1)
+                            continue
+                        }
+                        continuation.resume(throwing: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private static func parseJSON(bytes: UnsafeRawPointer, count: Int) -> ParsedJSON? {
+        autoreleasepool {
+            let slice = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: bytes), count: count, deallocator: .none)
+            return (try? JSONSerialization.jsonObject(with: slice, options: .fragmentsAllowed)).map(ParsedJSON.init)
+        }
+    }
+
     static func serve(scope: MediaScope, allowProjects: Bool) async throws {
+        try await serve(input: STDIN_FILENO, scope: scope, allowProjects: allowProjects) { send($0) }
+    }
+
+    static func serve(input: Int32, chunkSize: Int = 64 * 1024, scope: MediaScope, allowProjects: Bool,
+                      write: @escaping @Sendable (Object?) -> Void) async throws {
         // Recent calls in order, including finished ones. Each waits for the one before it.
         var calls = [(id: NSObject, size: Int, task: Task<Void, Never>)]()
         var size = 0
-        var bytes = Data()
+        var lineBuffer = Data()
         var overflow = false
+        let reader = ChunkReader(fd: input, chunkSize: chunkSize)
         // Keep reading while calls run so a client can ping and cancel, even with more calls waiting.
-        for try await byte in FileHandle.standardInput.bytes {
-            if byte != 10 {
-                if bytes.count < byteLimit { bytes.append(byte) }
-                else { overflow = true }
-                continue
-            }
-            let line = overflow ? "" : String(decoding: bytes, as: UTF8.self)
-            defer { bytes.removeAll(keepingCapacity: true); overflow = false }
-            let request = try? JSONSerialization.jsonObject(with: bytes) as? Object
-            let method = request?["method"] as? String
-            if !overflow, method == "notifications/cancelled",
-               let params = request?["params"] as? Object, let id = params["requestId"] as? NSObject {
-                calls.last { $0.id == id }?.task.cancel()
-                continue
-            }
-            if !overflow, method == "tools/call", let id = request?["id"] as? NSObject {
-                while calls.count == callLimit || size + bytes.count > byteLimit {
-                    let oldest = calls.removeFirst()
-                    await oldest.task.value
-                    size -= oldest.size
+        while true {
+            let count = try await reader.readChunk()
+            if count == 0 { break }
+            var offset = 0
+            while offset < count {
+                let remaining = count - offset
+                let base = reader.buffer.advanced(by: offset)
+                guard let newline = Darwin.memchr(base, 10, remaining) else {
+                    if !overflow {
+                        if lineBuffer.count + remaining > byteLimit {
+                            overflow = true
+                            lineBuffer.removeAll(keepingCapacity: true)
+                        } else {
+                            lineBuffer.append(base, count: remaining)
+                        }
+                    }
+                    offset = count
+                    continue
                 }
-                let previous = calls.last?.task
-                let task = Task.detached {
-                    await previous?.value
-                    if Task.isCancelled { return }
-                    let result = await respond(line, scope: scope, allowProjects: allowProjects)
-                    if !Task.isCancelled { send(result) }
+                let segmentLength = UnsafeRawPointer(base).distance(to: newline)
+                let lineLength: Int
+                let parsed: ParsedJSON?
+                if overflow {
+                    lineLength = 0
+                    parsed = nil
+                } else if lineBuffer.isEmpty {
+                    if segmentLength == 0 || segmentLength > byteLimit {
+                        lineLength = 0
+                        parsed = nil
+                    } else {
+                        lineLength = segmentLength
+                        parsed = parseJSON(bytes: base, count: segmentLength)
+                    }
+                } else if lineBuffer.count + segmentLength > byteLimit {
+                    lineLength = 0
+                    parsed = nil
+                } else {
+                    if segmentLength > 0 {
+                        lineBuffer.append(base, count: segmentLength)
+                    }
+                    lineLength = lineBuffer.count
+                    parsed = lineBuffer.withUnsafeBytes { raw in
+                        guard let ptr = raw.baseAddress else { return nil }
+                        return parseJSON(bytes: ptr, count: raw.count)
+                    }
                 }
-                calls.append((id, bytes.count, task))
-                size += bytes.count
-            } else {
-                send(await respond(line, scope: scope, allowProjects: allowProjects))
+                lineBuffer.removeAll(keepingCapacity: true)
+                overflow = false
+                offset += segmentLength + 1
+
+                let request = parsed?.value as? Object
+                let method = request?["method"] as? String
+                if method == "notifications/cancelled",
+                   let params = request?["params"] as? Object, let id = params["requestId"] as? NSObject {
+                    calls.last { $0.id == id }?.task.cancel()
+                    continue
+                }
+                if method == "tools/call", let id = request?["id"] as? NSObject {
+                    while calls.count == callLimit || size + lineLength > byteLimit {
+                        let oldest = calls.removeFirst()
+                        await oldest.task.value
+                        size -= oldest.size
+                    }
+                    let previous = calls.last?.task
+                    let task = Task.detached {
+                        await previous?.value
+                        if Task.isCancelled { return }
+                        let result = await respond(parsed, scope: scope, allowProjects: allowProjects)
+                        if !Task.isCancelled { write(result) }
+                    }
+                    calls.append((id, lineLength, task))
+                    size += lineLength
+                } else {
+                    write(await respond(parsed, scope: scope, allowProjects: allowProjects))
+                }
             }
         }
         await calls.last?.task.value
@@ -185,13 +286,12 @@ enum MCP {
         output.withLock { FileHandle.standardOutput.write(bytes) }
     }
 
-    private static func respond(_ line: String, scope: MediaScope, allowProjects: Bool) async -> Object? {
+    private static func respond(_ parsed: ParsedJSON?, scope: MediaScope, allowProjects: Bool) async -> Object? {
         var id: Any = NSNull()
         func error(_ code: Int, _ message: String, data: Object = [:]) -> Object {
             ["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message, "data": data] as Object]
         }
-        guard let json = try? JSONSerialization.jsonObject(with: Data(line.utf8), options: .fragmentsAllowed)
-        else { return error(-32700, "Parse error") }
+        guard let json = parsed?.value else { return error(-32700, "Parse error") }
         guard let request = json as? Object, request["jsonrpc"] as? String == "2.0",
               let method = request["method"] as? String else { return error(-32600, "Invalid request") }
         guard let identifier = request["id"] else { return nil }
