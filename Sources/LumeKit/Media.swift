@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import CoreImage
+import CoreMedia
 import ImageIO
 import UniformTypeIdentifiers
 
