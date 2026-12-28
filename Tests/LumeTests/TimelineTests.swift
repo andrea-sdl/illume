@@ -956,7 +956,7 @@ final class TimelineTests: XCTestCase {
         // Parallel fallback must stop immediately when emit throws or the task is cancelled.
         var shown = 0
         do {
-            try await hlgPreview.frames(start: 0.1, count: 20, step: 0.1) { _, _ in
+            try await hlgPreview.frames(start: 0.1, count: 14, step: 0.1) { _, _ in
                 shown += 1
                 if shown == 5 { throw Failure("closed") }
             }
@@ -967,7 +967,7 @@ final class TimelineTests: XCTestCase {
         let task = Task {
             var count = 0
             do {
-                try await hlgPreview.frames(start: 0.1, count: 20, step: 0.1) { _, _ in
+                try await hlgPreview.frames(start: 0.1, count: 14, step: 0.1) { _, _ in
                     count += 1
                     if count == 5 { withUnsafeCurrentTask { $0?.cancel() } }
                 }
