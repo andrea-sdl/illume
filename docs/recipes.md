@@ -31,7 +31,11 @@ illume cut.json output.mov
 - The output file must not exist yet.
 - Use `.mov` for video modes and `.m4a` for `"mode": "audio"`. `sdr` and
   `sdr2020` can also write `.mp4`. In `sdr`, that is H.264, which plays in any
-  browser.
+  browser, unless only the sound changes and the source is HEVC.
+- When a recipe only changes the sound of whole H.264 or HEVC files, Illume
+  copies the picture instead of encoding it again. It keeps the codec, frame rate
+  and quality of the source, so an HEVC source stays HEVC, also in `.mp4`. Set
+  `fps` to encode it again. Trimmed or edited clips are always encoded.
 - Illume refuses fields it does not know, in recipes and in styles files, and
   suggests the closest name. Run [`illume check`](#check-before-you-render) to
   find mistakes without rendering.
@@ -213,7 +217,7 @@ delivery or HDR output.
 | --- | --- | --- |
 | `copy` | `.mov` | Cuts without re-encoding. Cut points depend on keyframes. Disallows `layers`, `lut`, `fps`, `layout`, `stabilization` and `audio`. Joins whole HEVC files without re-encoding when they share one format and are safe to copy, such as untrimmed clips from one camera. Other HEVC joins re-encode with a warning to keep cuts exact, and SDR footage then becomes H.264. |
 | `audio` | `.m4a` | Extracts and mixes audio to M4A. Allows `audio` settings and `audioTracks`. Disallows pictures, plain backgrounds, `layers`, `lut`, `fps`, `layout` and `stabilization`. Cannot be previewed. |
-| `sdr` | `.mov` or `.mp4` | Encodes Rec.709 SDR in H.264. Converts HLG and PQ sources to Rec.709 before applying `lut` and `layers`. |
+| `sdr` | `.mov` or `.mp4` | Encodes Rec.709 SDR in H.264, or copies the picture when only the sound changes. Converts HLG and PQ sources to Rec.709 before applying `lut` and `layers`. |
 | `sdr2020` | `.mov` or `.mp4` | Encodes 10-bit HEVC (Main 10) SDR Rec.2020. Accepts SDR Rec.2020 input, or PQ Rec.2020 input with `pqLUT`. Video overlays must be SDR. |
 | `hlg` | `.mov` | Experimental HEVC HDR output. Source must already use HLG. Check results on an HDR reference display. Dynamic Dolby Vision metadata is lost. |
 | `pq` | `.mov` | Experimental HEVC HDR output. Source must already use PQ unless `convertSDR` is `true`. Check results on an HDR reference display. Dynamic Dolby Vision metadata is lost. |
@@ -515,7 +519,8 @@ illume loudness intro.mp4
 ```
 
 This prints the integrated loudness in LUFS and the true peak in dB, measured as
-ITU-R BS.1770 describes. A recipe is measured without exporting it. Many web
+ITU-R BS.1770 describes. A recipe is measured without exporting it, and
+its pictures are not read, so run `illume check` to find mistakes in them. Many web
 platforms play sound at about -14 LUFS. Keep the peak below -1 dB. `volume` cannot
 go above `1`, so a quiet recording can stay below that level.
 

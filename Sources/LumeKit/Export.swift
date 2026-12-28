@@ -2,6 +2,7 @@ import AVFoundation
 import CoreGraphics
 import CoreMedia
 import CoreVideo
+import Dispatch
 import Foundation
 
 func transfer(_ track: AVAssetTrack) async throws -> String? {
@@ -49,7 +50,7 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil,
     try require(!fm.fileExists(atPath: output.path), "\(output.lastPathComponent) already exists. Choose a new file name")
     let root = path.deletingLastPathComponent()
     try scope?.validate(spec, at: root)
-    let timeline = try await prepare(spec, root: root, scope: scope, graphics: graphics)
+    let timeline = try await prepare(spec, root: root, scope: scope, graphics: graphics, allowVideoRemux: true)
     let asset = timeline.asset
     let composition = timeline.composition
     let mix = timeline.mix
@@ -60,7 +61,10 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil,
     let rendered = timeline.recipe
     let tmp = output.deletingLastPathComponent().appendingPathComponent(UUID().uuidString+"."+ext)
     defer { try? fm.removeItem(at:tmp) }
-    if let composition, rendered.convertSDR == true || rendered.mode == .sdr2020 {
+    if let remux = timeline.remuxVideo {
+        try await remuxVideo(asset, remux: remux, mix: mix, duration: cursor, to: tmp,
+                             optimizeForNetworkUse: ext == "mp4")
+    } else if let composition, rendered.convertSDR == true || rendered.mode == .sdr2020 {
         try await writeMain10(asset, composition: composition, mix: mix, pq: rendered.mode == .pq, to: tmp)
         if rendered.mode == .sdr2020 { try Rec2020.finish(tmp) }
     } else {
@@ -162,6 +166,228 @@ private func startsIndependently(_ track: AVAssetTrack, of source: AVAsset) thro
     return idrTypes.contains(type)
 }
 
+struct RemuxVideo {
+    let format: CMFormatDescription
+    let transform: CGAffineTransform
+}
+
+/// Whether a video recipe has no visual edits and can remux compressed video samples
+/// directly while mixing and AAC-encoding audio. Every clip must be a whole, plain-timed
+/// H.264 or HEVC file starting on a sync sample, sharing one format and transform.
+private func remuxableVideo(_ spec: Recipe, originalMode: Mode, library: MediaLibrary) async throws -> RemuxVideo? {
+    // Only for video render modes where audio is edited. A .copy join that downgraded
+    // to re-encoding must stay on the re-encode path.
+    guard originalMode != .copy, [.sdr, .hlg, .pq].contains(spec.mode) else { return nil }
+    let hasAudioEdit = spec.audio != nil || !(spec.audioTracks ?? []).isEmpty || spec.clips.contains { $0.soundtrack != nil }
+    guard hasAudioEdit else { return nil }
+    // Zero visual edits at the recipe level.
+    guard spec.layout == nil, spec.focus == nil, spec.stabilization == nil, spec.cropZoom == nil,
+          spec.shots == nil, spec.followSpeakers != true, spec.lut == nil, spec.pqLUT == nil,
+          spec.convertSDR != true, spec.fps == nil, spec.background == nil,
+          (spec.layers ?? []).allSatisfy({ $0.enabled == false }) else { return nil }
+    var first: (format: CMFormatDescription, transform: CGAffineTransform)?
+    for clip in spec.clips {
+        try Task.checkCancellation()
+        // Zero visual edits at the clip level; whole-file clips only.
+        guard clip.isMovie, (clip.start ?? 0) == 0, clip.end == nil,
+              (clip.speed ?? 1) == 1, (clip.hold ?? 0) == 0,
+              clip.fit == nil, (clip.zooms ?? []).isEmpty else { return nil }
+        let source = try await library.open(clip.file ?? "")
+        guard let track = try await source.loadTracks(withMediaType: .video).first else { return nil }
+        let (formats, segments, transform) = try await track.load(.formatDescriptions, .segments, .preferredTransform)
+        let duration = try await source.load(.duration)
+        guard formats.count == 1, let format = formats.first else { return nil }
+        let codec = CMFormatDescriptionGetMediaSubType(format)
+        guard codec == kCMVideoCodecType_H264 || codec == kCMVideoCodecType_HEVC else { return nil }
+        // Never bypass HDR -> SDR tone mapping.
+        let tf = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
+        if spec.mode == .sdr && isHDR(tf) { return nil }
+        // Rendering converts wide color to the Rec.709 that sdr promises.
+        let primaries = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_ColorPrimaries) as? String
+        if spec.mode == .sdr, let primaries, primaries != AVVideoColorPrimaries_ITU_R_709_2 { return nil }
+        guard segments.count == 1, let segment = segments.first,
+              hasPlainTiming(track, in: segment, of: duration) else { return nil }
+        // Verify keyframe start via AVSampleCursor so no broken GOP or leading B-frames occur.
+        guard let cursor = track.makeSampleCursorAtFirstSampleInDecodeOrder(),
+              cursor.presentationTimeStamp == .zero,
+              cursor.currentSampleSyncInfo.sampleIsFullSync.boolValue else { return nil }
+        let dep = cursor.currentSampleDependencyInfo
+        if dep.sampleIndicatesWhetherItDependsOnOthers.boolValue && dep.sampleDependsOnOthers.boolValue { return nil }
+        // Multi-clip HEVC joins additionally require an IDR reset at every clip boundary.
+        if spec.clips.count > 1 && codec == kCMVideoCodecType_HEVC {
+            guard try startsIndependently(track, of: source) else { return nil }
+        }
+        guard let first else {
+            first = (format, transform)
+            continue
+        }
+        guard CMFormatDescriptionEqual(format, otherFormatDescription: first.format),
+              transform == first.transform else { return nil }
+    }
+    return first.map { RemuxVideo(format: $0.format, transform: $0.transform) }
+}
+
+/// Holds AVAssetReader/AVAssetWriter state strictly confined to a single serial queue.
+private final class RemuxSession: @unchecked Sendable {
+    let reader: AVAssetReader
+    let writer: AVAssetWriter
+    let pairs: [(AVAssetReaderOutput, AVAssetWriterInput)]
+    var remaining: Int
+    var failed: Error?
+    var finished = false
+    var continuation: CheckedContinuation<Void, Error>?
+
+    init(reader: AVAssetReader, writer: AVAssetWriter, pairs: [(AVAssetReaderOutput, AVAssetWriterInput)]) {
+        self.reader = reader
+        self.writer = writer
+        self.pairs = pairs
+        self.remaining = pairs.count
+    }
+
+    func finish(error: Error?) {
+        guard !finished else { return }
+        finished = true
+        failed = error
+        if error != nil {
+            reader.cancelReading()
+            writer.cancelWriting()
+        }
+        if let continuation {
+            self.continuation = nil
+            if let error {
+                continuation.resume(throwing: error)
+            } else {
+                continuation.resume()
+            }
+        }
+    }
+
+    func start(on queue: DispatchQueue, continuation: CheckedContinuation<Void, Error>) {
+        if finished {
+            if let failed { continuation.resume(throwing: failed) }
+            else { continuation.resume() }
+            return
+        }
+        self.continuation = continuation
+        for index in pairs.indices {
+            let target = pairs[index].1
+            target.requestMediaDataWhenReady(on: queue) { [self] in
+                self.pump(index: index)
+            }
+        }
+    }
+
+    private func pump(index: Int) {
+        if finished { return }
+        guard writer.status == .writing else {
+            finish(error: writer.error ?? Failure("Encoder stopped"))
+            return
+        }
+        let (source, target) = pairs[index]
+        while target.isReadyForMoreMediaData {
+            if finished { return }
+            var done = false
+            var failure: Error?
+            autoreleasepool {
+                guard let sample = source.copyNextSampleBuffer() else {
+                    if let error = reader.error {
+                        failure = error
+                    } else {
+                        done = true
+                    }
+                    return
+                }
+                if CMSampleBufferGetNumSamples(sample) == 0 { return }
+                if !target.append(sample) {
+                    failure = writer.error ?? Failure("Cannot write remuxed sample")
+                }
+            }
+            if let failure {
+                finish(error: failure)
+                return
+            }
+            if done {
+                target.markAsFinished()
+                remaining -= 1
+                if remaining == 0 { finish(error: nil) }
+                return
+            }
+        }
+    }
+}
+
+/// Remuxes compressed video samples directly while mixing and AAC-encoding audio tracks.
+private func remuxVideo(_ asset: AVComposition, remux: RemuxVideo, mix: AVAudioMix?,
+                        duration: CMTime, to url: URL, optimizeForNetworkUse: Bool) async throws {
+    guard let videoTrack = asset.tracks(withMediaType: .video).first else {
+        throw Failure("Missing video track")
+    }
+    let reader = try AVAssetReader(asset: asset)
+    let fileType: AVFileType = url.pathExtension.lowercased() == "mp4" ? .mp4 : .mov
+    let writer = try AVAssetWriter(outputURL: url, fileType: fileType)
+    writer.shouldOptimizeForNetworkUse = optimizeForNetworkUse
+
+    let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: nil)
+    videoOutput.alwaysCopiesSampleData = false
+    let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: remux.format)
+    videoInput.transform = remux.transform
+    var pairs: [(AVAssetReaderOutput, AVAssetWriterInput)] = [(videoOutput, videoInput)]
+
+    let audioTracks = asset.tracks(withMediaType: .audio)
+    if !audioTracks.isEmpty {
+        let audioOutput = AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 48000,
+            AVNumberOfChannelsKey: 2
+        ])
+        audioOutput.audioMix = mix
+        audioOutput.alwaysCopiesSampleData = false
+        let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVNumberOfChannelsKey: 2,
+            AVSampleRateKey: 48000,
+            // About what the export presets write.
+            AVEncoderBitRateKey: 256000
+        ])
+        pairs.append((audioOutput, audioInput))
+    }
+
+    for (source, target) in pairs {
+        guard reader.canAdd(source), writer.canAdd(target) else { throw Failure("Unsupported remux configuration") }
+        reader.add(source)
+        writer.add(target)
+    }
+    guard writer.startWriting() else { throw writer.error ?? Failure("Cannot initialize writer") }
+    writer.startSession(atSourceTime: .zero)
+    guard reader.startReading() else {
+        writer.cancelWriting()
+        throw reader.error ?? Failure("Cannot read composition")
+    }
+
+    let queue = DispatchQueue(label: "illume.remux")
+    let session = RemuxSession(reader: reader, writer: writer, pairs: pairs)
+    try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                session.start(on: queue, continuation: continuation)
+            }
+        }
+    } onCancel: {
+        queue.async {
+            session.finish(error: CancellationError())
+        }
+    }
+
+    guard reader.status == .completed else {
+        reader.cancelReading()
+        writer.cancelWriting()
+        throw reader.error ?? Failure("Incomplete read")
+    }
+    writer.endSession(atSourceTime: duration)
+    await writer.finishWriting()
+    guard writer.status == .completed else { throw writer.error ?? Failure("Incomplete write") }
+}
+
 struct Timeline {
     let recipe: Recipe
     let asset: AVComposition
@@ -175,14 +401,17 @@ struct Timeline {
     let segments: [Segment]
     /// Every picture in clips and layers.
     let pictures: [Picture]
+    let remuxVideo: RemuxVideo?
 }
 
 /// `silent` leaves out the audio mix and skips stretching sound. The sound stays on the timeline,
 /// because it can set its length.
 /// `audioOnly` skips video tracks and rendering, keeping only audio tracks and mix.
 func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
-             graphics: GraphicsAccess, silent: Bool = false, audioOnly: Bool = false) async throws -> Timeline {
+             graphics: GraphicsAccess, silent: Bool = false, audioOnly: Bool = false,
+             allowVideoRemux: Bool = false) async throws -> Timeline {
     var spec = recipe
+    let originalMode = spec.mode
     let modeAudio = spec.mode == .audio
     let skipVideo = modeAudio || audioOnly
     let asset = AVMutableComposition()
@@ -315,7 +544,10 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     var composition: AVVideoComposition?
     var overlays = [MixInput]()
     var pictures = segments.compactMap(\.picture)
-    if !skipVideo && spec.mode != .copy {
+    let remux = allowVideoRemux ? try await remuxableVideo(spec, originalMode: originalMode, library: library) : nil
+    if remux != nil {
+        if spec.styles != nil { _ = try loadStyles(spec, root: root) }
+    } else if !skipVideo && spec.mode != .copy {
         try await spec.renderGraphics(root: root, duration: cursor.seconds, access: graphics)
         let rendered = try await render(asset, spec, root, canvas, segments: segments, library: library, sources: sources, silent: silent)
         composition = rendered.composition
@@ -348,5 +580,6 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
                                overlays: overlays, duration: cursor.seconds, silent: silent)
     return Timeline(recipe: spec, asset: asset, composition: composition, mix: mix,
                     duration: cursor, canvas: canvas, preset: preset, firstTransfer: firstTransfer,
-                    hasAudio: hasAudio || !overlays.isEmpty, segments: segments, pictures: pictures)
+                    hasAudio: hasAudio || !overlays.isEmpty, segments: segments, pictures: pictures,
+                    remuxVideo: remux)
 }
