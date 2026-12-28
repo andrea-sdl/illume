@@ -124,6 +124,43 @@ final class FeedbackTests: XCTestCase {
         XCTAssertTrue(session.activeNotes.ids.isEmpty)
     }
 
+    @MainActor func testOpenNoteDoesNotKeepRebuildingAChangedRecipe() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let movie = root.appendingPathComponent("clip.mov"), moved = root.appendingPathComponent("moved.mov")
+        try await FileManager.default.copyItem(at: blankMovie().url, to: movie)
+        let recipe = root.appendingPathComponent("reel.json")
+        func write(_ clip: String) throws {
+            try Data(#"{"mode":"sdr","clips":[{"file":"\#(clip)"}]}"#.utf8).write(to: recipe, options: .atomic)
+        }
+        func wait(until ready: () -> Bool) async throws {
+            for _ in 0..<1000 where !ready() { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(ready())
+        }
+        try write("clip.mov")
+        let session = Session()
+        session.watch(recipe, seconds: nil, scope: nil, edit: nil)
+        defer { session.watcher?.cancel() }
+        try await wait { session.revision == 1 }
+
+        session.begin()
+        try write("missing.mov")
+        try await wait { session.previewError != nil }
+        session.previewError = nil
+        try write("clip.mov")
+        try await Task.sleep(for: .seconds(1.5))
+        // Building again would fail without the movie.
+        try FileManager.default.moveItem(at: movie, to: moved)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertNil(session.previewError)
+        XCTAssertEqual(session.revision, 1)
+        try FileManager.default.moveItem(at: moved, to: movie)
+        session.finish()
+        try await wait { session.revision == 2 }
+        XCTAssertNil(session.previewError)
+    }
+
     func testFreehandResizesWithPictureAndIgnoresLetterbox() throws {
         let video = CGRect(x: 0, y: 50, width: 800, height: 450)
         var stroke = NoteStroke()
