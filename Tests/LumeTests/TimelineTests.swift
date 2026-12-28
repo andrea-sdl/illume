@@ -1843,4 +1843,85 @@ final class TimelineTests: XCTestCase {
         let toneMapInfo = try await inspectVideo(toneMapOut)
         XCTAssertFalse(isHDR(toneMapInfo.transfer), "HDR -> SDR tone-map must produce SDR transfer")
     }
+
+    func testFindsPartsWhereNothingMoves() throws {
+        func parts(_ body: String) throws -> [ExportPart]? {
+            let styles = #"{"title":{"kind":"text"},"inset":{"kind":"video"}}"#
+            let file = try recipe(body, styles: styles)
+            let spec = try loadRecipe(file)
+            var segments = [Segment](), start = 0.0
+            for clip in spec.clips {
+                let movie = Segment.Content.movie(.identity, nil)
+                segments.append(Segment(content: clip.isMovie ? movie : .blank, start: CMTime(seconds: start, preferredTimescale: 600),
+                                        contain: false, zooms: clip.zooms ?? []))
+                start += clip.duration ?? clip.end ?? 0
+            }
+            return try repeatingParts(spec, segments: segments, styles: loadStyles(spec, root: root), duration: start)
+        }
+        func tail(_ start: Int) -> ExportPart { ExportPart(start: start, length: nil) }
+
+        let card = #""clips":[{"duration":60.5}]"#
+        let whole = [ExportPart(start: 0, length: 5, count: 11), tail(55)]
+        XCTAssertEqual(try parts(card), whole)
+        XCTAssertEqual(try parts(#"\#(card),"layers":[{"style":"title","text":"Hi"}]"#), whole)
+        XCTAssertEqual(try parts(#"\#(card),"layers":[{"style":"title","text":"Hi","start":1,"end":8.2,"fade":0.5}]"#),
+                       [ExportPart(start: 0, length: 9), ExportPart(start: 9, length: 5, count: 10), tail(59)])
+        XCTAssertEqual(try parts(#"\#(card),"layers":[{"style":"title","text":"Hi","fade":0,"fadeOut":10}]"#),
+                       [ExportPart(start: 0, length: 5, count: 9), tail(45)])
+        XCTAssertEqual(try parts(#""clips":[{"file":"a.mov","end":3},{"duration":60}]"#),
+                       [ExportPart(start: 0, length: 3), ExportPart(start: 3, length: 5, count: 11), tail(58)])
+
+        let keys = #""keyframes":[{"time":0,"x":0},{"time":60,"x":0.5}]"#
+        XCTAssertNil(try parts(#"\#(card),"layers":[{"style":"title","text":"Hi",\#(keys)}]"#), "moving title")
+        XCTAssertNil(try parts(#"\#(card),"layers":[{"style":"title","text":"Hi","fade":30}]"#), "title that always fades")
+        XCTAssertNil(try parts(#"\#(card),"layers":[{"style":"inset","file":"a.mov"}]"#), "video layer")
+        XCTAssertNil(try parts(#"\#(card),"shots":[{"time":0,"center":0.5}]"#), "shots")
+        XCTAssertNil(try parts(#""clips":[{"file":"a.png","duration":60,"zooms":[{"time":0,"left":0,"top":0,"width":1,"height":1}]}]"#), "zoom")
+        XCTAssertNil(try parts(#""clips":[{"file":"a.mov","end":60},{"duration":30}]"#), "mostly footage")
+        XCTAssertNil(try parts(#""clips":[{"duration":15},{"duration":15},{"duration":15}]"#), "slideshow")
+        let captions = (0..<6).map { #"{"style":"title","text":"\#($0)","start":\#($0 * 10),"end":\#($0 * 10 + 9)}"# }
+        XCTAssertNil(try parts(#"\#(card),"layers":[\#(captions.joined(separator: ","))]"#), "captions")
+    }
+
+    func testLongStillsRepeatEncodedFrames() async throws {
+        try picture("green.png", width: 320, height: 180, color: [0, 255, 0])
+        try await movie("red.mov", width: 320, height: 180, frames: 60) { _, _ in [255, 0, 0] }
+        try tone("music.wav", seconds: 45, amplitude: 0.2)
+        let file = try recipe(#"""
+        "clips":[{"file":"red.mov"},{"file":"green.png","duration":40},{"duration":3.5}],
+        "layers":[{"style":"title","text":"Episode 12","start":2,"end":42}],
+        "audioTracks":[{"file":"music.wav","end":45}]
+        """#, styles: #"{"title":{"kind":"text","y":0.8,"height":0.2,"size":0.1}}"#)
+        let output = root.appendingPathComponent("out.mp4")
+        let seconds = try await export(file, to: output)
+        XCTAssertEqual(seconds, 45.5, accuracy: 0.01)
+
+        let encoded = try await samples(output)
+        XCTAssertEqual(encoded.pictures.count, 1365)
+        // The still part starts after 2 seconds and repeats every 5.
+        XCTAssertTrue(encoded.pictures[60..<210] == encoded.pictures[210..<360], "Encoded frames of the still part must repeat")
+        let check = root.appendingPathComponent("check.json")
+        try Data(#"{"mode":"sdr","clips":[{"file":"out.mp4"}]}"#.utf8).write(to: check)
+        let shown = [(0.0, red), (1.95, red), (2.0, green), (7.0, green), (31.99, green), (41.9, green), (42.05, gray), (45.4, gray)]
+        for (time, color) in shown {
+            expect(try await colors(check, at: time, [(0.5, 0.5)]), [color], "At \(time) seconds")
+        }
+        let wanted = try await measureLoudness(file)
+        let found = try await measureLoudness(output)
+        XCTAssertEqual(try XCTUnwrap(found.integratedLUFS), try XCTUnwrap(wanted.integratedLUFS), accuracy: 0.2)
+        let left = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        XCTAssertEqual(Set(left), ["green.png", "red.mov", "music.wav", "styles.json", file.lastPathComponent, "out.mp4", "check.json"],
+                       "Temporary files must be deleted")
+    }
+
+    func testCancellingARepeatedStillLeavesNothing() async throws {
+        let file = try recipe(#""clips":[{"duration":600}]"#)
+        let output = root.appendingPathComponent("out.mov")
+        let task = Task { try await export(file, to: output) }
+        try await Task.sleep(for: .milliseconds(300))
+        task.cancel()
+        let result = await task.result
+        XCTAssertThrowsError(try result.get())
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)), ["styles.json", file.lastPathComponent])
+    }
 }

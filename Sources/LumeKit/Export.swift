@@ -68,23 +68,16 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil,
         try await writeMain10(asset, composition: composition, mix: mix, pq: rendered.mode == .pq, to: tmp)
         if rendered.mode == .sdr2020 { try Rec2020.finish(tmp) }
     } else {
-        guard let session = AVAssetExportSession(asset:asset,presetName:preset) else { throw Failure("Unsupported preset") }
-        session.videoComposition = composition
-        // In one pass the encoder tints a flat, dark background at the start. Two passes take
-        // about twice as long, so footage keeps one.
-        session.canPerformMultiplePassesOverSourceMediaData = timeline.segments.first?.isStill == true
-        session.audioMix = mix
-        session.outputURL = tmp
-        session.outputFileType = [ "m4a": .m4a, "mp4": .mp4 ][ext] ?? .mov
-        // Lets a browser start playing an MP4 before it has the whole file.
-        session.shouldOptimizeForNetworkUse = ext == "mp4"
-        await withTaskCancellationHandler {
-            await session.export()
-        } onCancel: {
-            session.cancelExport()
+        let repeated = try await exportRepeating(timeline, root: root, to: tmp)
+        if !repeated {
+            try await encode(asset, preset: preset, to: tmp) { session in
+                session.videoComposition = composition
+                // In one pass the encoder tints a flat, dark background at the start. Two passes take
+                // about twice as long, so footage keeps one.
+                session.canPerformMultiplePassesOverSourceMediaData = timeline.segments.first?.isStill == true
+                session.audioMix = mix
+            }
         }
-        if let error = session.error { throw error }
-        try require(session.status == .completed,"Export interrupted")
     }
     let result = AVURLAsset(url:tmp)
     let seconds = try await result.load(.duration).seconds
@@ -109,6 +102,23 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil,
     try Task.checkCancellation()
     try fm.moveItem(at:tmp,to:output)
     return seconds
+}
+
+func encode(_ asset: AVAsset, preset: String, to file: URL, configure: (AVAssetExportSession) -> Void = { _ in }) async throws {
+    guard let session = AVAssetExportSession(asset:asset,presetName:preset) else { throw Failure("Unsupported preset") }
+    configure(session)
+    let ext = file.pathExtension.lowercased()
+    session.outputURL = file
+    session.outputFileType = [ "m4a": .m4a, "mp4": .mp4 ][ext] ?? .mov
+    // Lets a browser start playing an MP4 before it has the whole file.
+    session.shouldOptimizeForNetworkUse = ext == "mp4"
+    await withTaskCancellationHandler {
+        await session.export()
+    } onCancel: {
+        session.cancelExport()
+    }
+    if let error = session.error { throw error }
+    try require(session.status == .completed,"Export interrupted")
 }
 
 /// Whether HEVC clips play the same everywhere when their samples are joined as they are.
