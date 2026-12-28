@@ -422,6 +422,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     var cursor = CMTime.zero, canvas = CGSize.zero, hasAudio = false
     var firstTransfer: String?
     var segments = [Segment]()
+    var soundSources = [URL: SoundSource]()
     // Read before the movies open, to notice one that changes while Illume works.
     var sources = !skipVideo && spec.followSpeakers == true ? sourceStates(spec.clips, root: root) : nil
     // Clips on an SDR timeline can differ, because each one is placed on the frame by itself.
@@ -525,8 +526,9 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
                             "Replacement audio does not cover cut")
             }
             if overlap.isValid && !overlap.isEmpty {
-                try await insertSound(overlap, of: track, from: sound, into: audio,
-                                      at: clipStart + scaled(overlap.start-start, by: speed), speed: speed, silent: silent)
+                let played = try await insertSound(overlap, of: track, from: sound, into: audio,
+                                                   at: clipStart + scaled(overlap.start-start, by: speed), speed: speed, silent: silent)
+                if let file = played.asset as? AVURLAsset { soundSources[file.url] = played }
                 hasAudio = true
             } else if modeAudio { throw Failure("No audio in cut") }
         } else if modeAudio || clip.soundtrack != nil { throw Failure("Missing audio: \(name)") }
@@ -576,7 +578,14 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     }
     let added = try await addAudioTracks(spec.audioTracks ?? [], to: asset, library: library, duration: cursor.seconds)
     overlays += added.inputs
-    let mix = try makeAudioMix(asset, main: hasAudio ? audio : nil, voices: added.voices, settings: spec.audio,
+    var mainAudio = hasAudio ? [audio] : []
+    // An export of this sound alone is mono when the first clip is. A second track would make it stereo.
+    let startsInMono = audio.segments.first { !$0.isEmpty }?.sourceURL.flatMap { soundSources[$0]?.format }?.mChannelsPerFrame == 1
+    let keepsChannels = audioOnly || !overlays.isEmpty || !startsInMono
+    if hasAudio && !silent && spec.mode != .copy && keepsChannels {
+        mainAudio = try separateFormats(of: audio, in: asset, sources: soundSources)
+    }
+    let mix = try makeAudioMix(asset, main: mainAudio, voices: added.voices, settings: spec.audio,
                                overlays: overlays, duration: cursor.seconds, silent: silent)
     return Timeline(recipe: spec, asset: asset, composition: composition, mix: mix,
                     duration: cursor, canvas: canvas, preset: preset, firstTransfer: firstTransfer,

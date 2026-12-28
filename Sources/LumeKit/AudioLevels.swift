@@ -35,12 +35,23 @@ struct AudioLevels {
     }
 
     static func read(_ asset: AVAsset, track: AVAssetTrack, from start: CMTime = .zero) throws -> AudioLevels {
+        try read(asset, tracks: [track], from: start)
+    }
+
+    /// Measures tracks that play one after another as one sound.
+    static func read(_ asset: AVAsset, tracks: [AVAssetTrack], from start: CMTime = .zero) throws -> AudioLevels {
         let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+        let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
             AVLinearPCMIsNonInterleaved: false, AVLinearPCMIsBigEndianKey: false
-        ])
+        ]
+        let output: AVAssetReaderOutput
+        if tracks.count == 1 {
+            output = AVAssetReaderTrackOutput(track: tracks[0], outputSettings: settings)
+        } else {
+            output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: settings)
+        }
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw Failure("Cannot decode audio levels") }
         reader.add(output)

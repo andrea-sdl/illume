@@ -293,7 +293,7 @@ final class AudioTests: XCTestCase {
             MixInput(track: overlay1, settings: AudioSettings(volume: 0.8, fadeIn: nil, fadeOut: nil, keyframes: nil, ducking: duck1), start: 0, duration: 2),
             MixInput(track: overlay2, settings: AudioSettings(volume: 0.6, fadeIn: nil, fadeOut: nil, keyframes: nil, ducking: duck2), start: 0.2, duration: 1.8)
         ]
-        let audioMix = try XCTUnwrap(try makeAudioMix(composition, main: main, settings: nil, overlays: inputs, duration: 2))
+        let audioMix = try XCTUnwrap(try makeAudioMix(composition, main: [main], settings: nil, overlays: inputs, duration: 2))
         XCTAssertEqual(audioMix.inputParameters.count, 2)
         // During the burst at 0.75s, both overlays are ducked to volume * floor.
         XCTAssertEqual(volume(audioMix.inputParameters[0], at: 0.75), 0.8 * 0.2, accuracy: 1e-4)

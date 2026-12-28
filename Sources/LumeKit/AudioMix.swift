@@ -323,23 +323,24 @@ struct MixInput {
 }
 
 /// Ducking follows the clips' sound and every audio track marked as a voice.
+/// `main` has more than one track when clips with different audio formats play one after another.
 /// `silent` still checks the settings, but measures no sound and returns no mix.
-func makeAudioMix(_ asset: AVMutableComposition, main: AVCompositionTrack?, voices: [AVCompositionTrack] = [],
+func makeAudioMix(_ asset: AVMutableComposition, main: [AVCompositionTrack], voices: [AVCompositionTrack] = [],
                   settings: AudioSettings?, overlays: [MixInput], duration: Double, silent: Bool = false) throws -> AVAudioMix? {
     guard settings != nil || !overlays.isEmpty else { return nil }
     var inputs = overlays
     if let settings {
-        guard let main else { throw Failure("Missing main audio") }
+        try require(!main.isEmpty, "Missing main audio")
         try require(settings.ducking == nil, "Set ducking on an overlay to follow the main audio")
-        inputs.append(MixInput(track: main, settings: settings, start: 0, duration: duration))
+        inputs += main.map { MixInput(track: $0, settings: settings, start: 0, duration: duration) }
     }
-    let sidechain = [main].compactMap { $0 } + voices
-    for input in inputs { try input.check(hasSidechain: !sidechain.isEmpty) }
+    let hasSidechain = !main.isEmpty || !voices.isEmpty
+    for input in inputs { try input.check(hasSidechain: hasSidechain) }
     if silent { return nil }
     var levels = [AudioLevels]()
     if overlays.contains(where: { $0.settings.ducking != nil }) {
-        levels = try [main].compactMap { $0 }.map { try AudioLevels.read(asset, track: $0) } +
-            voices.map { try AudioLevels.read(asset, voice: $0) }
+        if !main.isEmpty { levels.append(try AudioLevels.read(asset, tracks: main)) }
+        levels += try voices.map { try AudioLevels.read(asset, voice: $0) }
     }
     let mix = AVMutableAudioMix()
     var cachedRanges = [SidechainKey: [Range<Double>]]()
