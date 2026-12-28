@@ -315,9 +315,12 @@ extension Recipe {
     }
 
     /// Points every graphics layer at its rendered movie.
-    mutating func renderGraphics(root: URL, duration: Double, access: GraphicsAccess, cache: URL? = nil) async throws {
+    /// When `audioOnly` is true, skips muted graphics layers (`layer.audio == nil`).
+    mutating func renderGraphics(root: URL, duration: Double, access: GraphicsAccess, cache: URL? = nil,
+                                 audioOnly: Bool = false) async throws {
         var fingerprints = [URL: String]()
         for (index, layer) in (layers ?? []).enumerated() {
+            if audioOnly && layer.audio == nil { continue }
             guard let project = try graphicsProject(layer, root: root) else { continue }
             let movie = try await project.movie(access: access, cache: cache, fingerprints: &fingerprints)
             layers?[index].rendered = movie

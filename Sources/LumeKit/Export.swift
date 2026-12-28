@@ -1,4 +1,8 @@
 import AVFoundation
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Foundation
 
 func transfer(_ track: AVAssetTrack) async throws -> String? {
     guard let desc = try await track.load(.formatDescriptions).first else { return nil }
@@ -175,20 +179,22 @@ struct Timeline {
 
 /// `silent` leaves out the audio mix and skips stretching sound. The sound stays on the timeline,
 /// because it can set its length.
+/// `audioOnly` skips video tracks and rendering, keeping only audio tracks and mix.
 func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
-             graphics: GraphicsAccess, silent: Bool = false) async throws -> Timeline {
+             graphics: GraphicsAccess, silent: Bool = false, audioOnly: Bool = false) async throws -> Timeline {
     var spec = recipe
-    let audioOnly = spec.mode == .audio
+    let modeAudio = spec.mode == .audio
+    let skipVideo = modeAudio || audioOnly
     let asset = AVMutableComposition()
     guard let audio = asset.addMutableTrack(withMediaType:.audio,preferredTrackID:kCMPersistentTrackID_Invalid)
     else { throw Failure("No audio track") }
-    let video = audioOnly ? nil : asset.addMutableTrack(withMediaType:.video,preferredTrackID:kCMPersistentTrackID_Invalid)
-    try require(audioOnly || video != nil,"No video track")
+    let video = skipVideo ? nil : asset.addMutableTrack(withMediaType:.video,preferredTrackID:kCMPersistentTrackID_Invalid)
+    try require(skipVideo || video != nil,"No video track")
     var cursor = CMTime.zero, canvas = CGSize.zero, hasAudio = false
     var firstTransfer: String?
     var segments = [Segment]()
     // Read before the movies open, to notice one that changes while Illume works.
-    var sources = spec.followSpeakers == true ? sourceStates(spec.clips, root: root) : nil
+    var sources = !skipVideo && spec.followSpeakers == true ? sourceStates(spec.clips, root: root) : nil
     // Clips on an SDR timeline can differ, because each one is placed on the frame by itself.
     let flexible = spec.mode == .sdr
     let library = MediaLibrary(root: root)
@@ -198,16 +204,18 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
         func add(_ content: Segment.Content) {
             segments.append(Segment(content: content, start: clipStart, contain: clip.fit == .contain, zooms: clip.zooms ?? []))
         }
-        if !clip.isMovie, let video, let seconds = clip.duration {
+        if !clip.isMovie, let seconds = clip.duration {
             let length = CMTime(seconds: seconds, preferredTimescale: 60000)
-            // A track is only valid while its asset is, so keep the asset.
-            let blank = try await blankMovie()
-            guard let track = try await blank.loadTracks(withMediaType: .video).first else { throw Failure("Missing background") }
-            let whole = try await track.load(.timeRange)
-            try video.insertTimeRange(whole, of: track, at: cursor)
-            video.scaleTimeRange(CMTimeRange(start: cursor, duration: whole.duration), toDuration: length)
-            add(try clip.file.map { .picture(try Picture($0, root: root)) } ?? .blank)
-            try Zoom.check(clip.zooms ?? [], duration: seconds)
+            if let video {
+                // A track is only valid while its asset is, so keep the asset.
+                let blank = try await blankMovie()
+                guard let track = try await blank.loadTracks(withMediaType: .video).first else { throw Failure("Missing background") }
+                let whole = try await track.load(.timeRange)
+                try video.insertTimeRange(whole, of: track, at: cursor)
+                video.scaleTimeRange(CMTimeRange(start: cursor, duration: whole.duration), toDuration: length)
+                add(try clip.file.map { .picture(try Picture($0, root: root)) } ?? .blank)
+                try Zoom.check(clip.zooms ?? [], duration: seconds)
+            }
             cursor = cursor + length
             continue
         }
@@ -273,7 +281,9 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
             cursor = cursor + (try insert(range, of: track, into: video, at: cursor, speed: speed, hold: clip.hold ?? 0))
             try Zoom.check(clip.zooms ?? [], duration: (cursor - clipStart).seconds)
         } else {
-            cursor = cursor + scaled(range.duration, by: speed) + CMTime(seconds: clip.hold ?? 0, preferredTimescale: 60000)
+            let hold = clip.hold ?? 0
+            cursor = cursor + scaled(range.duration, by: speed)
+            if hold > 0 { cursor = cursor + CMTime(seconds: hold, preferredTimescale: 60000) }
         }
         var sound = source
         if let soundtrack = clip.soundtrack { sound = try await library.open(soundtrack) }
@@ -289,8 +299,8 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
                 try await insertSound(overlap, of: track, from: sound, into: audio,
                                       at: clipStart + scaled(overlap.start-start, by: speed), speed: speed, silent: silent)
                 hasAudio = true
-            } else if audioOnly { throw Failure("No audio in cut") }
-        } else if audioOnly || clip.soundtrack != nil { throw Failure("Missing audio: \(name)") }
+            } else if modeAudio { throw Failure("No audio in cut") }
+        } else if modeAudio || clip.soundtrack != nil { throw Failure("Missing audio: \(name)") }
         if scope != nil { try require(cursor.seconds <= 14400, "MCP timeline exceeds four hours") }
     }
     if !hasAudio { asset.removeTrack(audio) }
@@ -305,12 +315,32 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     var composition: AVVideoComposition?
     var overlays = [MixInput]()
     var pictures = segments.compactMap(\.picture)
-    if !audioOnly && spec.mode != .copy {
+    if !skipVideo && spec.mode != .copy {
         try await spec.renderGraphics(root: root, duration: cursor.seconds, access: graphics)
         let rendered = try await render(asset, spec, root, canvas, segments: segments, library: library, sources: sources, silent: silent)
         composition = rendered.composition
         overlays = rendered.audio
         pictures += rendered.pictures
+    } else if audioOnly && !modeAudio && spec.mode != .copy {
+        let hasUnmutedLayers = (spec.layers ?? []).contains { $0.enabled != false && $0.audio != nil }
+        if hasUnmutedLayers {
+            let styles = try loadStyles(spec, root: root)
+            let duration = cursor.seconds
+            for layer in spec.layers ?? [] where layer.enabled != false && layer.audio != nil {
+                let look = try layer.look(in: styles)
+                try require(look.kind == .video, "Layer audio requires video")
+            }
+            try await spec.renderGraphics(root: root, duration: duration, access: graphics, audioOnly: true)
+            for layer in spec.layers ?? [] where layer.enabled != false && layer.audio != nil {
+                try Task.checkCancellation()
+                let a = layer.start ?? 0, b = layer.end ?? duration
+                try require(a >= 0 && a < b && b <= duration + 0.0001 && (layer.fade ?? 0) >= 0 && (layer.fadeOut ?? 0) >= 0,
+                            "Invalid overlay times")
+                if let input = try await VideoLayer.addAudio(layer, to: asset, library: library, duration: duration, silent: silent) {
+                    overlays.append(input)
+                }
+            }
+        }
     }
     let added = try await addAudioTracks(spec.audioTracks ?? [], to: asset, library: library, duration: cursor.seconds)
     overlays += added.inputs
