@@ -32,10 +32,13 @@ illume cut.json output.mov
 - Use `.mov` for video modes and `.m4a` for `"mode": "audio"`. `sdr` and
   `sdr2020` can also write `.mp4`. In `sdr`, that is H.264, which plays in any
   browser, unless only the sound changes and the source is HEVC.
-- When a recipe only changes the sound of whole H.264 or HEVC files, Illume
-  copies the picture instead of encoding it again. It keeps the codec, frame rate
-  and quality of the source, so an HEVC source stays HEVC, also in `.mp4`. Set
-  `fps` to encode it again. Trimmed or edited clips are always encoded.
+- When a recipe only joins whole H.264 or HEVC files of the same format, or only
+  changes their sound, Illume copies the picture instead of encoding it again. It
+  keeps the codec, frame rate, quality and size of the source, so an HEVC source
+  stays HEVC, also in `.mp4`. Set `fps` to encode it again. Trimmed, edited or
+  unusual clips are always encoded, and so are a single file with no edits and
+  HEVC files joined in `sdr` without changing the sound.
+- When a clip's sound lasts longer than its picture, the last picture stays on screen.
 - Illume refuses fields it does not know, in recipes and in styles files, and
   suggests the closest name. Run [`illume check`](#check-before-you-render) to
   find mistakes without rendering.

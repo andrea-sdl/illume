@@ -62,29 +62,18 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil,
     let tmp = output.deletingLastPathComponent().appendingPathComponent(UUID().uuidString+"."+ext)
     defer { try? fm.removeItem(at:tmp) }
     if let remux = timeline.remuxVideo {
-        try await remuxVideo(asset, remux: remux, mix: mix, duration: cursor, to: tmp,
-                             optimizeForNetworkUse: ext == "mp4")
+        try await remuxVideo(timeline, remux, to: tmp)
     } else if let composition, rendered.convertSDR == true || rendered.mode == .sdr2020 {
         try await writeMain10(asset, composition: composition, mix: mix, pq: rendered.mode == .pq, to: tmp)
         if rendered.mode == .sdr2020 { try Rec2020.finish(tmp) }
     } else {
-        guard let session = AVAssetExportSession(asset:asset,presetName:preset) else { throw Failure("Unsupported preset") }
-        session.videoComposition = composition
-        // In one pass the encoder tints a flat, dark background at the start. Two passes take
-        // about twice as long, so footage keeps one.
-        session.canPerformMultiplePassesOverSourceMediaData = timeline.segments.first?.isStill == true
-        session.audioMix = mix
-        session.outputURL = tmp
-        session.outputFileType = [ "m4a": .m4a, "mp4": .mp4 ][ext] ?? .mov
-        // Lets a browser start playing an MP4 before it has the whole file.
-        session.shouldOptimizeForNetworkUse = ext == "mp4"
-        await withTaskCancellationHandler {
-            await session.export()
-        } onCancel: {
-            session.cancelExport()
+        try await encode(asset, preset: preset, to: tmp) { session in
+            session.videoComposition = composition
+            // In one pass the encoder tints a flat, dark background at the start. Two passes take
+            // about twice as long, so footage keeps one.
+            session.canPerformMultiplePassesOverSourceMediaData = timeline.segments.first?.isStill == true
+            session.audioMix = mix
         }
-        if let error = session.error { throw error }
-        try require(session.status == .completed,"Export interrupted")
     }
     let result = AVURLAsset(url:tmp)
     let seconds = try await result.load(.duration).seconds
@@ -111,10 +100,28 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil,
     return seconds
 }
 
+func encode(_ asset: AVAsset, preset: String, to file: URL, configure: (AVAssetExportSession) -> Void = { _ in }) async throws {
+    guard let session = AVAssetExportSession(asset:asset,presetName:preset) else { throw Failure("Unsupported preset") }
+    configure(session)
+    let ext = file.pathExtension.lowercased()
+    session.outputURL = file
+    session.outputFileType = [ "m4a": .m4a, "mp4": .mp4 ][ext] ?? .mov
+    // Lets a browser start playing an MP4 before it has the whole file.
+    session.shouldOptimizeForNetworkUse = ext == "mp4"
+    await withTaskCancellationHandler {
+        await session.export()
+    } onCancel: {
+        session.cancelExport()
+    }
+    if let error = session.error { throw error }
+    try require(session.status == .completed,"Export interrupted")
+}
+
 /// Whether HEVC clips play the same everywhere when their samples are joined as they are.
 /// Each clip must be a whole file that starts on its own, and all files must share one format.
 /// Any doubt means no, because a wrong yes shows broken frames in some players.
-private func canCopyJoin(_ clips: [Clip], library: MediaLibrary) async throws -> Bool {
+/// `thorough` also looks at every stored picture, which is worth the wait only for an export.
+private func canCopyJoin(_ clips: [Clip], library: MediaLibrary, thorough: Bool) async throws -> Bool {
     var first: (video: CMFormatDescription, audio: CMFormatDescription?)?
     for clip in clips {
         try Task.checkCancellation()
@@ -136,7 +143,8 @@ private func canCopyJoin(_ clips: [Clip], library: MediaLibrary) async throws ->
         guard CMFormatDescriptionEqual(format, otherFormatDescription: first.video),
               CMFormatDescriptionEqual(audio, otherFormatDescription: first.audio) else { return false }
     }
-    return true
+    guard thorough else { return true }
+    return try await canCopyPictures(clips, library: library)
 }
 
 /// A trimmed or shifted file keeps frames outside its edit, and some players show them.
@@ -169,23 +177,26 @@ private func startsIndependently(_ track: AVAssetTrack, of source: AVAsset) thro
 struct RemuxVideo {
     let format: CMFormatDescription
     let transform: CGAffineTransform
+    /// Keeps the exact times of the first clip. AVFoundation would round them to 1/600 of a second.
+    let timescale: CMTimeScale
 }
 
 /// Whether a video recipe has no visual edits and can remux compressed video samples
 /// directly while mixing and AAC-encoding audio. Every clip must be a whole, plain-timed
 /// H.264 or HEVC file starting on a sync sample, sharing one format and transform.
 private func remuxableVideo(_ spec: Recipe, originalMode: Mode, library: MediaLibrary) async throws -> RemuxVideo? {
-    // Only for video render modes where audio is edited. A .copy join that downgraded
-    // to re-encoding must stay on the re-encode path.
+    // Only for video render modes where audio is edited or files are joined. A single file with
+    // no edits is encoded, to convert or shrink it. A .copy join that downgraded to re-encoding
+    // must stay on the re-encode path.
     guard originalMode != .copy, [.sdr, .hlg, .pq].contains(spec.mode) else { return nil }
     let hasAudioEdit = spec.audio != nil || !(spec.audioTracks ?? []).isEmpty || spec.clips.contains { $0.soundtrack != nil }
-    guard hasAudioEdit else { return nil }
+    guard hasAudioEdit || spec.clips.count > 1 else { return nil }
     // Zero visual edits at the recipe level.
     guard spec.layout == nil, spec.focus == nil, spec.stabilization == nil, spec.cropZoom == nil,
           spec.shots == nil, spec.followSpeakers != true, spec.lut == nil, spec.pqLUT == nil,
           spec.convertSDR != true, spec.fps == nil, spec.background == nil,
           (spec.layers ?? []).allSatisfy({ $0.enabled == false }) else { return nil }
-    var first: (format: CMFormatDescription, transform: CGAffineTransform)?
+    var first: RemuxVideo?
     for clip in spec.clips {
         try Task.checkCancellation()
         // Zero visual edits at the clip level; whole-file clips only.
@@ -195,197 +206,165 @@ private func remuxableVideo(_ spec: Recipe, originalMode: Mode, library: MediaLi
         let source = try await library.open(clip.file ?? "")
         guard let track = try await source.loadTracks(withMediaType: .video).first else { return nil }
         let (formats, segments, transform) = try await track.load(.formatDescriptions, .segments, .preferredTransform)
-        let duration = try await source.load(.duration)
+        let timescale = try await track.load(.naturalTimeScale)
         guard formats.count == 1, let format = formats.first else { return nil }
         let codec = CMFormatDescriptionGetMediaSubType(format)
         guard codec == kCMVideoCodecType_H264 || codec == kCMVideoCodecType_HEVC else { return nil }
+        // A plain sdr join promises H.264.
+        if !hasAudioEdit && spec.mode == .sdr && codec == kCMVideoCodecType_HEVC { return nil }
         // Never bypass HDR -> SDR tone mapping.
         let tf = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
         if spec.mode == .sdr && isHDR(tf) { return nil }
         // Rendering converts wide color to the Rec.709 that sdr promises.
         let primaries = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_ColorPrimaries) as? String
         if spec.mode == .sdr, let primaries, primaries != AVVideoColorPrimaries_ITU_R_709_2 { return nil }
-        guard segments.count == 1, let segment = segments.first,
-              hasPlainTiming(track, in: segment, of: duration) else { return nil }
-        // Verify keyframe start via AVSampleCursor so no broken GOP or leading B-frames occur.
-        guard let cursor = track.makeSampleCursorAtFirstSampleInDecodeOrder(),
-              cursor.presentationTimeStamp == .zero,
-              cursor.currentSampleSyncInfo.sampleIsFullSync.boolValue else { return nil }
-        let dep = cursor.currentSampleDependencyInfo
-        if dep.sampleIndicatesWhetherItDependsOnOthers.boolValue && dep.sampleDependsOnOthers.boolValue { return nil }
-        // Multi-clip HEVC joins additionally require an IDR reset at every clip boundary.
-        if spec.clips.count > 1 && codec == kCMVideoCodecType_HEVC {
-            guard try startsIndependently(track, of: source) else { return nil }
-        }
+        guard isOrdinary(format), segments.count == 1, let segment = segments.first,
+              showsEveryFrame(of: track, segment) else { return nil }
         guard let first else {
-            first = (format, transform)
+            first = RemuxVideo(format: format, transform: transform, timescale: timescale)
             continue
         }
-        guard CMFormatDescriptionEqual(format, otherFormatDescription: first.format),
-              transform == first.transform else { return nil }
+        guard hasSamePictureFormat(format, first.format), transform == first.transform else { return nil }
     }
-    return first.map { RemuxVideo(format: $0.format, transform: $0.transform) }
+    guard let first, try await canCopyPictures(spec.clips, library: library) else { return nil }
+    return first
 }
 
-/// Holds AVAssetReader/AVAssetWriter state strictly confined to a single serial queue.
-private final class RemuxSession: @unchecked Sendable {
-    let reader: AVAssetReader
-    let writer: AVAssetWriter
-    let pairs: [(AVAssetReaderOutput, AVAssetWriterInput)]
-    var remaining: Int
-    var failed: Error?
-    var finished = false
-    var continuation: CheckedContinuation<Void, Error>?
+/// Whether the edit only moves the first picture to zero, as FFmpeg does for files with B-frames.
+/// Such an edit may be rounded to a millisecond.
+private func showsEveryFrame(of track: AVAssetTrack, _ segment: AVAssetTrackSegment) -> Bool {
+    let (source, target) = (segment.timeMapping.source, segment.timeMapping.target)
+    guard !segment.isEmpty, target.start == .zero, target.duration == source.duration,
+          let first = track.makeSampleCursor(presentationTimeStamp: .negativeInfinity),
+          let last = track.makeSampleCursor(presentationTimeStamp: .positiveInfinity) else { return false }
+    let hidden = last.presentationTimeStamp + last.currentSampleDuration - source.end
+    return first.presentationTimeStamp == source.start && hidden <= CMTime(value: 1, timescale: 1000)
+}
 
-    init(reader: AVAssetReader, writer: AVAssetWriter, pairs: [(AVAssetReaderOutput, AVAssetWriterInput)]) {
-        self.reader = reader
-        self.writer = writer
-        self.pairs = pairs
-        self.remaining = pairs.count
+/// MP4 files note their own bit rate next to the format. It does not change how pictures decode.
+private func hasSamePictureFormat(_ one: CMFormatDescription, _ other: CMFormatDescription) -> Bool {
+    let originals = [kCMFormatDescriptionExtension_VerbatimSampleDescription, kCMFormatDescriptionExtension_VerbatimISOSampleEntry]
+    return CMFormatDescriptionEqualIgnoringExtensionKeys(one, otherFormatDescription: other,
+        extensionKeysToIgnore: originals as CFArray, sampleDescriptionExtensionAtomKeysToIgnore: ["btrt"] as CFArray)
+}
+
+/// Rendering also turns interlaced, stretched and professional formats into ones that play anywhere.
+private func isOrdinary(_ format: CMFormatDescription) -> Bool {
+    func value(_ key: CFString) -> Any? { CMFormatDescriptionGetExtension(format, extensionKey: key) }
+    if let fields = value(kCMFormatDescriptionExtension_FieldCount) as? Int, fields != 1 { return false }
+    if let shape = value(kCMFormatDescriptionExtension_PixelAspectRatio) as? [CFString: Int],
+       shape[kCMFormatDescriptionKey_PixelAspectRatioHorizontalSpacing] != shape[kCMFormatDescriptionKey_PixelAspectRatioVerticalSpacing] { return false }
+    guard CMFormatDescriptionGetMediaSubType(format) == kCMVideoCodecType_H264 else { return true }
+    let atoms = value(kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Any]
+    guard let configuration = atoms?["avcC"] as? Data, configuration.count > 1 else { return false }
+    let baseline: UInt8 = 66, main: UInt8 = 77, high: UInt8 = 100
+    return [baseline, main, high].contains(configuration[configuration.startIndex + 1])
+}
+
+/// Looks at every stored picture without decoding it. Copying would keep damage that encoding
+/// reports, pictures that players cannot seek to, and settings that spill into the next clip.
+private func canCopyPictures(_ clips: [Clip], library: MediaLibrary) async throws -> Bool {
+    for name in Set(clips.compactMap(\.file)) {
+        let source = try await library.open(name)
+        guard let track = try await source.loadTracks(withMediaType: .video).first,
+              let format = try await track.load(.formatDescriptions).first else { return false }
+        let reader = try AVAssetReader(asset: source)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { return false }
+        reader.add(output)
+        guard reader.startReading() else { return false }
+        defer { reader.cancelReading() }
+        var isFirst = true
+        while let sample = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            if CMSampleBufferGetNumSamples(sample) == 0 { continue }
+            guard let units = NALUnits(sample, format) else { return false }
+            if units.hasParameterSets && clips.count > 1 { return false }
+            if isFirst && !units.isIDR { return false }
+            if units.isSync && !units.isIDR && !units.isLabelled { return false }
+            isFirst = false
+        }
+        guard reader.status == .completed, !isFirst else { return false }
     }
+    return true
+}
 
-    func finish(error: Error?) {
-        guard !finished else { return }
-        finished = true
-        failed = error
-        if error != nil {
-            reader.cancelReading()
-            writer.cancelWriting()
-        }
-        if let continuation {
-            self.continuation = nil
-            if let error {
-                continuation.resume(throwing: error)
-            } else {
-                continuation.resume()
-            }
-        }
-    }
+/// The parts of one stored H.264 or HEVC picture.
+private struct NALUnits {
+    /// An IDR picture resets the decoder.
+    private(set) var isIDR = false
+    private(set) var hasParameterSets = false
+    let isSync: Bool
+    /// HEVC files can say what kind of picture a sync sample is. Without that, players
+    /// cannot seek near one that is not an IDR.
+    let isLabelled: Bool
 
-    func start(on queue: DispatchQueue, continuation: CheckedContinuation<Void, Error>) {
-        if finished {
-            if let failed { continuation.resume(throwing: failed) }
-            else { continuation.resume() }
-            return
+    /// Nil when the parts do not add up to the picture, as in a damaged or incomplete file.
+    init?(_ sample: CMSampleBuffer, _ format: CMFormatDescription) {
+        guard CMSampleBufferGetNumSamples(sample) == 1, let data = CMSampleBufferGetDataBuffer(sample) else { return nil }
+        let attachments = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]])?.first
+        isSync = attachments?[kCMSampleAttachmentKey_NotSync] as? Bool != true
+        isLabelled = attachments?[kCMSampleAttachmentKey_HEVCSyncSampleNALUnitType] != nil
+        let isHEVC = CMFormatDescriptionGetMediaSubType(format) == kCMVideoCodecType_HEVC
+        var lengthSize: Int32 = 0
+        if isHEVC {
+            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, parameterSetIndex: 0, parameterSetPointerOut: nil,
+                parameterSetSizeOut: nil, parameterSetCountOut: nil, nalUnitHeaderLengthOut: &lengthSize)
+        } else {
+            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: 0, parameterSetPointerOut: nil,
+                parameterSetSizeOut: nil, parameterSetCountOut: nil, nalUnitHeaderLengthOut: &lengthSize)
         }
-        self.continuation = continuation
-        for index in pairs.indices {
-            let target = pairs[index].1
-            target.requestMediaDataWhenReady(on: queue) { [self] in
-                self.pump(index: index)
-            }
+        guard lengthSize == 4 else { return nil }
+        let total = CMBlockBufferGetDataLength(data)
+        var offset = 0, hasPicture = false
+        var header = [UInt8](repeating: 0, count: 5)
+        while offset < total {
+            guard offset + header.count <= total,
+                  CMBlockBufferCopyDataBytes(data, atOffset: offset, dataLength: header.count, destination: &header) == noErr else { return nil }
+            let length = header.prefix(4).reduce(0) { $0 << 8 | Int($1) }
+            let isForbidden = header[4] & 0x80 != 0
+            guard length > 0, !isForbidden, offset + 4 + length <= total else { return nil }
+            let type = isHEVC ? Int(header[4] >> 1) : Int(header[4] & 0x1F)
+            hasPicture = hasPicture || (isHEVC ? (0...31).contains(type) : (1...5).contains(type))
+            isIDR = isIDR || (isHEVC ? [19, 20].contains(type) : type == 5)
+            hasParameterSets = hasParameterSets || (isHEVC ? (32...34).contains(type) : [7, 8].contains(type))
+            offset += 4 + length
         }
-    }
-
-    private func pump(index: Int) {
-        if finished { return }
-        guard writer.status == .writing else {
-            finish(error: writer.error ?? Failure("Encoder stopped"))
-            return
-        }
-        let (source, target) = pairs[index]
-        while target.isReadyForMoreMediaData {
-            if finished { return }
-            var done = false
-            var failure: Error?
-            autoreleasepool {
-                guard let sample = source.copyNextSampleBuffer() else {
-                    if let error = reader.error {
-                        failure = error
-                    } else {
-                        done = true
-                    }
-                    return
-                }
-                if CMSampleBufferGetNumSamples(sample) == 0 { return }
-                if !target.append(sample) {
-                    failure = writer.error ?? Failure("Cannot write remuxed sample")
-                }
-            }
-            if let failure {
-                finish(error: failure)
-                return
-            }
-            if done {
-                target.markAsFinished()
-                remaining -= 1
-                if remaining == 0 { finish(error: nil) }
-                return
-            }
-        }
+        guard hasPicture else { return nil }
     }
 }
 
-/// Remuxes compressed video samples directly while mixing and AAC-encoding audio tracks.
-private func remuxVideo(_ asset: AVComposition, remux: RemuxVideo, mix: AVAudioMix?,
-                        duration: CMTime, to url: URL, optimizeForNetworkUse: Bool) async throws {
-    guard let videoTrack = asset.tracks(withMediaType: .video).first else {
-        throw Failure("Missing video track")
-    }
-    let reader = try AVAssetReader(asset: asset)
-    let fileType: AVFileType = url.pathExtension.lowercased() == "mp4" ? .mp4 : .mov
-    let writer = try AVAssetWriter(outputURL: url, fileType: fileType)
-    writer.shouldOptimizeForNetworkUse = optimizeForNetworkUse
+/// Copies the compressed pictures and encodes the sound as the timeline's preset does, so its
+/// channels, sample rate and quality do not depend on whether the pictures were copied.
+private func remuxVideo(_ timeline: Timeline, _ remux: RemuxVideo, to file: URL) async throws {
+    guard let joined = timeline.asset.mutableCopy() as? AVMutableComposition,
+          let sound = timeline.asset.mutableCopy() as? AVMutableComposition,
+          let video = joined.tracks(withMediaType: .video).first else { throw Failure("Missing video track") }
+    joined.tracks(withMediaType: .audio).forEach(joined.removeTrack)
+    sound.tracks(withMediaType: .video).forEach(sound.removeTrack)
+    let pictures = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: remux.format)
+    pictures.transform = remux.transform
+    pictures.mediaTimeScale = remux.timescale
+    var streams: [(AVAssetReaderOutput, AVAssetWriterInput)] = [(AVAssetReaderTrackOutput(track: video, outputSettings: nil), pictures)]
 
-    let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: nil)
-    videoOutput.alwaysCopiesSampleData = false
-    let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: remux.format)
-    videoInput.transform = remux.transform
-    var pairs: [(AVAssetReaderOutput, AVAssetWriterInput)] = [(videoOutput, videoInput)]
-
-    let audioTracks = asset.tracks(withMediaType: .audio)
-    if !audioTracks.isEmpty {
-        let audioOutput = AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: 48000,
-            AVNumberOfChannelsKey: 2
-        ])
-        audioOutput.audioMix = mix
-        audioOutput.alwaysCopiesSampleData = false
-        let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVNumberOfChannelsKey: 2,
-            AVSampleRateKey: 48000,
-            // About what the export presets write.
-            AVEncoderBitRateKey: 256000
-        ])
-        pairs.append((audioOutput, audioInput))
+    let encoded = file.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".mov")
+    defer { try? FileManager.default.removeItem(at: encoded) }
+    if !sound.tracks.isEmpty {
+        try await encode(sound, preset: timeline.preset, to: encoded) { $0.audioMix = timeline.mix }
+        let movie = AVURLAsset(url: encoded, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        guard let source = try await movie.loadTracks(withMediaType: .audio).first,
+              let audio = joined.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { throw Failure("Lost audio") }
+        let (range, formats) = try await source.load(.timeRange, .formatDescriptions)
+        try audio.insertTimeRange(range, of: source, at: range.start)
+        streams.append((AVAssetReaderTrackOutput(track: audio, outputSettings: nil),
+                        AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: formats.first)))
     }
-
-    for (source, target) in pairs {
-        guard reader.canAdd(source), writer.canAdd(target) else { throw Failure("Unsupported remux configuration") }
-        reader.add(source)
-        writer.add(target)
-    }
-    guard writer.startWriting() else { throw writer.error ?? Failure("Cannot initialize writer") }
-    writer.startSession(atSourceTime: .zero)
-    guard reader.startReading() else {
-        writer.cancelWriting()
-        throw reader.error ?? Failure("Cannot read composition")
-    }
-
-    let queue = DispatchQueue(label: "illume.remux")
-    let session = RemuxSession(reader: reader, writer: writer, pairs: pairs)
-    try await withTaskCancellationHandler {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            queue.async {
-                session.start(on: queue, continuation: continuation)
-            }
-        }
-    } onCancel: {
-        queue.async {
-            session.finish(error: CancellationError())
-        }
-    }
-
-    guard reader.status == .completed else {
-        reader.cancelReading()
-        writer.cancelWriting()
-        throw reader.error ?? Failure("Incomplete read")
-    }
-    writer.endSession(atSourceTime: duration)
-    await writer.finishWriting()
-    guard writer.status == .completed else { throw writer.error ?? Failure("Incomplete write") }
+    let isMP4 = file.pathExtension.lowercased() == "mp4"
+    let writer = try AVAssetWriter(outputURL: file, fileType: isMP4 ? .mp4 : .mov)
+    writer.shouldOptimizeForNetworkUse = isMP4
+    try await transcode(streams, from: AVAssetReader(asset: joined), to: writer, duration: timeline.duration)
 }
 
 struct Timeline {
@@ -423,6 +402,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
     var firstTransfer: String?
     var segments = [Segment]()
     var soundSources = [String: SoundSource]()
+    var gaps = [CMTimeRange]()
     // Read before the movies open, to notice one that changes while Illume works.
     var sources = !skipVideo && spec.followSpeakers == true ? sourceStates(spec.clips, root: root) : nil
     // Clips on an SDR timeline can differ, because each one is placed on the frame by itself.
@@ -478,7 +458,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
                 if spec.mode == .copy && spec.clips.count > 1,
                    let format = try await track.load(.formatDescriptions).first,
                    CMFormatDescriptionGetMediaSubType(format) == kCMVideoCodecType_HEVC,
-                   try await !canCopyJoin(spec.clips, library: library) {
+                   try await !canCopyJoin(spec.clips, library: library, thorough: allowVideoRemux) {
                     // Open GOPs can reference frames outside the edit list.
                     spec.mode = .sdr
                     if tf == AVVideoTransferFunction_ITU_R_2100_HLG { spec.mode = .hlg }
@@ -509,6 +489,8 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
             default: break
             }
             cursor = cursor + (try insert(range, of: track, into: video, at: cursor, speed: speed, hold: clip.hold ?? 0))
+            let pictureEnd = try await clipStart + scaled(track.load(.timeRange).end - start, by: speed)
+            if clipStart < pictureEnd && pictureEnd < cursor { gaps.append(CMTimeRange(start: pictureEnd, end: cursor)) }
             try Zoom.check(clip.zooms ?? [], duration: (cursor - clipStart).seconds)
         } else {
             let hold = clip.hold ?? 0
@@ -551,7 +533,7 @@ func prepare(_ recipe: Recipe, root: URL, scope: MediaScope?,
         if spec.styles != nil { _ = try loadStyles(spec, root: root) }
     } else if !skipVideo && spec.mode != .copy {
         try await spec.renderGraphics(root: root, duration: cursor.seconds, access: graphics)
-        let rendered = try await render(asset, spec, root, canvas, segments: segments, library: library, sources: sources, silent: silent)
+        let rendered = try await render(asset, spec, root, canvas, segments: segments, gaps: gaps, library: library, sources: sources, silent: silent)
         composition = rendered.composition
         overlays = rendered.audio
         pictures += rendered.pictures

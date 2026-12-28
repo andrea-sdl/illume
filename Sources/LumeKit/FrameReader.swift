@@ -65,7 +65,8 @@ final class FrameReader {
         }
         composition.sourceTrackIDForFrameTiming = clock.trackID
         composition.instructions = [FrameInstruction(track: track, duration: timeline.duration,
-                                                     overlays: instruction.overlays + [clock.trackID], draw: instruction.draw)]
+                                                     overlays: instruction.overlays + [clock.trackID],
+                                                     gaps: instruction.gaps, draw: instruction.draw)]
         reader = try AVAssetReader(asset: asset)
         // Scaling here gives the same pixels as an image generator and keeps large frames out of memory.
         output = AVAssetReaderVideoCompositionOutput(videoTracks: asset.tracks(withMediaType: .video), videoSettings: [

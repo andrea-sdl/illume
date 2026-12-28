@@ -88,15 +88,19 @@ final class TimelineTests: XCTestCase {
         try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: root.appendingPathComponent(name))
     }
 
-    private func tone(_ name: String, seconds: Double, amplitude: Double, from start: Double = 0,
-                      settings: [String: Any]? = nil) throws {
-        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
-        let count = Int(seconds * 48000)
+    private func tone(_ name: String, seconds: Double, amplitude: Double, from start: Double = 0, rate: Double = 48000,
+                      layout: AudioChannelLayoutTag = kAudioChannelLayoutTag_Stereo, settings: [String: Any]? = nil) throws {
+        let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: layout))
+        let format = AVAudioFormat(standardFormatWithSampleRate: rate, channelLayout: layout)
+        let count = Int(seconds * rate)
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)))
         buffer.frameLength = AVAudioFrameCount(count)
-        for channel in 0..<2 {
+        for channel in 0..<Int(format.channelCount) {
+            // After the first two, every channel is quieter, so a changed order is noticed.
+            let level = amplitude / Double(max(1, channel))
             for frame in 0..<count {
-                buffer.floatChannelData?[channel][frame] = Double(frame) < start * 48000 ? 0 : Float(amplitude * sin(2 * .pi * 997 * Double(frame) / 48000))
+                let time = Double(frame) / rate
+                buffer.floatChannelData?[channel][frame] = time < start ? 0 : Float(level * sin(2 * .pi * 997 * time))
             }
         }
         try AVAudioFile(forWriting: root.appendingPathComponent(name), settings: settings ?? format.settings).write(from: buffer)
@@ -1683,7 +1687,7 @@ final class TimelineTests: XCTestCase {
     private func encodedMovie(_ name: String, width: Int, height: Int, frames: Int, rate: Int32 = 30,
                               hlg: Bool = false, codec: AVVideoCodecType = .h264, primaries: String? = nil,
                               transform: CGAffineTransform = .identity,
-                              maxKeyFrameInterval: Int? = nil,
+                              maxKeyFrameInterval: Int? = nil, timescale: CMTimeScale = 0,
                               color: (Int, Bool) -> [UInt8]) async throws {
         let writer = try AVAssetWriter(outputURL: root.appendingPathComponent(name), fileType: .mov)
         var compression: [String: Any] = [:]
@@ -1700,6 +1704,7 @@ final class TimelineTests: XCTestCase {
         if !compression.isEmpty { settings[AVVideoCompressionPropertiesKey] = compression }
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.transform = transform
+        input.mediaTimeScale = timescale
         let pixelFormat = hlg ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
@@ -1896,6 +1901,65 @@ final class TimelineTests: XCTestCase {
         XCTAssertNil(pretrimTimeline.remuxVideo, "Pre-trimmed file with edit list must fall back to re-encoding")
     }
 
+    func testSoundOfCopiedVideoMatchesEncodedVideo() async throws {
+        func sound(_ name: String) async throws -> (rate: Double, channels: UInt32, layout: Data, samples: Data) {
+            let asset = AVURLAsset(url: root.appendingPathComponent(name))
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
+            let track = try XCTUnwrap(tracks.first)
+            let formats = try await track.load(.formatDescriptions)
+            let format = try XCTUnwrap(formats.first)
+            let description = try XCTUnwrap(format.audioStreamBasicDescription)
+            var size = 0
+            let layout = CMAudioFormatDescriptionGetChannelLayout(format, sizeOut: &size)
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: [AVFormatIDKey: kAudioFormatLinearPCM])
+            reader.add(output)
+            XCTAssertTrue(reader.startReading())
+            var samples = Data()
+            while let sample = output.copyNextSampleBuffer() {
+                if let block = CMSampleBufferGetDataBuffer(sample) { samples.append(try block.dataBytes()) }
+            }
+            return (description.mSampleRate, description.mChannelsPerFrame, layout.map { Data(bytes: $0, count: size) } ?? Data(), samples)
+        }
+        try await encodedMovie("picture.mov", width: 320, height: 180, frames: 60) { frame, _ in [UInt8(frame * 4), 80, 80] }
+        try tone("music.wav", seconds: 2, amplitude: 0.1)
+        let cases: [(String, Double, AudioChannelLayoutTag, UInt32, Double)] = [
+            ("surround", 48000, kAudioChannelLayoutTag_MPEG_5_1_A, 6, 2),
+            ("mono", 44100, kAudioChannelLayoutTag_Mono, 1, 2),
+            ("stereo", 44100, kAudioChannelLayoutTag_Stereo, 2, 2),
+            ("short", 44100, kAudioChannelLayoutTag_Stereo, 2, 1.5)
+        ]
+        for (name, rate, layout, channels, seconds) in cases {
+            try tone(name + ".caf", seconds: seconds, amplitude: 0.2, rate: rate, layout: layout)
+            try await mux(video: "picture.mov", audio: name + ".caf", to: name + ".mov")
+            var edits = [(#""audio":{"volume":0.8}"#, rate)]
+            if name == "surround" {
+                edits.append((#""audioTracks":[{"file":"music.wav","end":2,"audio":{"volume":0.5}}]"#, 48000))
+            }
+            for (index, (edit, outputRate)) in edits.enumerated() {
+                // Setting the frame rate encodes the pictures.
+                for (output, fps) in [("copied", ""), ("encoded", #""fps":30,"#)] {
+                    let file = root.appendingPathComponent(output + ".json")
+                    try Data(#"{"mode":"sdr",\#(fps)"clips":[{"file":"\#(name).mov"}],\#(edit)}"#.utf8).write(to: file)
+                    let timeline = try await prepare(loadRecipe(file), root: root, scope: nil, graphics: .denied, allowVideoRemux: true)
+                    XCTAssertEqual(timeline.remuxVideo != nil, output == "copied")
+                    _ = try await export(file, to: root.appendingPathComponent("\(name)\(index)-\(output).mov"))
+                }
+                let copied = try await sound("\(name)\(index)-copied.mov")
+                let encoded = try await sound("\(name)\(index)-encoded.mov")
+                XCTAssertEqual(copied.rate, outputRate, name)
+                XCTAssertEqual(copied.channels, channels, name)
+                XCTAssertEqual(copied.rate, encoded.rate, name)
+                XCTAssertEqual(copied.channels, encoded.channels, name)
+                XCTAssertEqual(copied.layout, encoded.layout, name)
+                XCTAssertFalse(copied.samples.isEmpty, name)
+                XCTAssertTrue(copied.samples == encoded.samples, "\(name): the sound differs")
+            }
+        }
+        let left = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { UUID(uuidString: String($0.prefix(36))) != nil }
+        XCTAssertEqual(left, [], "The temporary sound must be removed")
+    }
+
     func testVisualEditsBypassVideoRemux() async throws {
         let (red, blue) = (red, blue)
         try await encodedMovie("sdr.mov", width: 320, height: 180, frames: 30, codec: .h264) { _, right in right ? blue : red }
@@ -1947,5 +2011,165 @@ final class TimelineTests: XCTestCase {
         _ = try await export(root.appendingPathComponent("tone-map.json"), to: toneMapOut)
         let toneMapInfo = try await inspectVideo(toneMapOut)
         XCTAssertFalse(isHDR(toneMapInfo.transfer), "HDR -> SDR tone-map must produce SDR transfer")
+    }
+
+    /// Copies a movie's samples so that decoding starts before the first picture. The edit then
+    /// starts at that picture instead of zero, as in files from FFmpeg with B-frames.
+    private func shift(_ name: String, to output: String) async throws {
+        let asset = AVURLAsset(url: root.appendingPathComponent(name))
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let track = try XCTUnwrap(tracks.first)
+        let (formats, range, timescale) = try await track.load(.formatDescriptions, .timeRange, .naturalTimeScale)
+        let reader = try AVAssetReader(asset: asset)
+        let source = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        reader.add(source)
+        XCTAssertTrue(reader.startReading())
+        let writer = try AVAssetWriter(outputURL: root.appendingPathComponent(output), fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: formats.first)
+        input.mediaTimeScale = timescale
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        let delay = CMTime(value: 2, timescale: timescale)
+        writer.startSession(atSourceTime: delay)
+        while let sample = source.copyNextSampleBuffer() {
+            if sample.numSamples == 0 { continue }
+            let timing = CMSampleTimingInfo(duration: sample.duration, presentationTimeStamp: sample.presentationTimeStamp + delay,
+                                            decodeTimeStamp: sample.decodeTimeStamp.isValid ? sample.decodeTimeStamp : sample.presentationTimeStamp)
+            while !input.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 1_000_000) }
+            XCTAssertTrue(input.append(try CMSampleBuffer(copying: sample, withNewTiming: [timing])))
+        }
+        input.markAsFinished()
+        writer.endSession(atSourceTime: range.duration + delay)
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+    }
+
+    private func pictureTimes(_ file: URL) async throws -> [Double] {
+        let asset = AVURLAsset(url: file)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: try XCTUnwrap(tracks.first), outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        var times = [Double]()
+        while let sample = output.copyNextSampleBuffer() {
+            if sample.imageBuffer != nil { times.append(sample.presentationTimeStamp.seconds) }
+        }
+        return times
+    }
+
+    private func soundRecipe(_ clips: [String], mode: String = "sdr") throws -> URL {
+        let list = clips.map { #"{"file":"\#($0)"}"# }.joined(separator: ",")
+        let sound = mode == "copy" ? "" : #","audioTracks":[{"file":"music.wav","end":1,"audio":{"volume":0.3}}]"#
+        let file = root.appendingPathComponent(UUID().uuidString + ".json")
+        try Data(#"{"mode":"\#(mode)","clips":[\#(list)]\#(sound)}"#.utf8).write(to: file)
+        return file
+    }
+
+    private func copiesPictures(_ file: URL) async throws -> Bool {
+        try await prepare(loadRecipe(file), root: root, scope: nil, graphics: .denied, allowVideoRemux: true).remuxVideo != nil
+    }
+
+    func testSoundEditsKeepPicturesAndTimesOfShiftedFiles() async throws {
+        // At 23 fps, no picture falls on a 600th of a second.
+        try await encodedMovie("plain.mov", width: 320, height: 180, frames: 46, rate: 23, timescale: 2300) { frame, _ in [UInt8(frame * 5), 80, 80] }
+        try await shift("plain.mov", to: "shifted.mov")
+        try tone("music.wav", seconds: 2, amplitude: 0.2)
+        let recipe = try soundRecipe(["shifted.mov", "shifted.mov"])
+        let shifted = AVURLAsset(url: root.appendingPathComponent("shifted.mov"))
+        let segments = try await shifted.loadTracks(withMediaType: .video).first?.load(.segments)
+        XCTAssertGreaterThan(try XCTUnwrap(segments?.first).timeMapping.source.start, .zero)
+        let isCopied = try await copiesPictures(recipe)
+        XCTAssertTrue(isCopied)
+        let output = root.appendingPathComponent("out.mov")
+        _ = try await export(recipe, to: output)
+        let pictures = try await samples(root.appendingPathComponent("plain.mov")).pictures
+        let copied = try await samples(output).pictures
+        XCTAssertEqual(copied, pictures + pictures)
+        let times = try await pictureTimes(output)
+        XCTAssertEqual(times.count, 92)
+        for (index, time) in times.enumerated() {
+            XCTAssertEqual(time, Double(index) / 23, accuracy: 0.0001, "Picture \(index)")
+        }
+    }
+
+    func testPlainJoinsOfWholeH264FilesAreCopied() async throws {
+        try await encodedMovie("a.mov", width: 320, height: 180, frames: 45) { frame, _ in [UInt8(frame * 5), 80, 80] }
+        try await encodedMovie("b.mov", width: 320, height: 180, frames: 30) { frame, _ in [80, UInt8(frame * 8), 80] }
+        try await encodedMovie("hevc.mov", width: 320, height: 180, frames: 30, codec: .hevc) { _, _ in [80, 80, 80] }
+        func file(_ fields: String) throws -> URL {
+            let file = root.appendingPathComponent(UUID().uuidString + ".json")
+            try Data("{\(fields)}".utf8).write(to: file)
+            return file
+        }
+        let join = try file(#""mode":"sdr","clips":[{"file":"a.mov"},{"file":"b.mov"}]"#)
+        let output = root.appendingPathComponent("join.mp4")
+        let seconds = try await export(join, to: output)
+        XCTAssertEqual(seconds, 2.5, accuracy: 0.01)
+        let first = try await samples(root.appendingPathComponent("a.mov")).pictures
+        let second = try await samples(root.appendingPathComponent("b.mov")).pictures
+        let joined = try await samples(output).pictures
+        XCTAssertEqual(joined, first + second)
+
+        let encoded = [
+            "a single file": #""mode":"sdr","clips":[{"file":"a.mov"}]"#,
+            "a trimmed clip": #""mode":"sdr","clips":[{"file":"a.mov","end":1},{"file":"b.mov"}]"#,
+            "a set frame rate": #""mode":"sdr","fps":30,"clips":[{"file":"a.mov"},{"file":"b.mov"}]"#,
+            "HEVC, as sdr promises H.264": #""mode":"sdr","clips":[{"file":"hevc.mov"},{"file":"hevc.mov"}]"#
+        ]
+        for (name, fields) in encoded {
+            let isCopied = try await copiesPictures(file(fields))
+            XCTAssertFalse(isCopied, name)
+        }
+    }
+
+    func testDamagedFilesAreNotCopied() async throws {
+        try tone("music.wav", seconds: 2, amplitude: 0.2)
+        // Noise keeps the pictures large enough to damage one.
+        try await encodedMovie("whole.mov", width: 320, height: 180, frames: 60, codec: .hevc) { frame, right in
+            [UInt8(frame * 97 % 256), UInt8(frame * 31 % 256), right ? 200 : 20]
+        }
+        let isWholeCopied = try await copiesPictures(soundRecipe(["whole.mov"]))
+        XCTAssertTrue(isWholeCopied)
+
+        let asset = AVURLAsset(url: root.appendingPathComponent("whole.mov"))
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let track = try XCTUnwrap(tracks.first)
+        let cursor = try XCTUnwrap(track.makeSampleCursor(presentationTimeStamp: CMTime(value: 1, timescale: 1)))
+        let place = cursor.currentSampleStorageRange
+        var bytes = try Data(contentsOf: root.appendingPathComponent("whole.mov"))
+        let start = Int(place.offset)
+        bytes.replaceSubrange(start..<start + 4, with: Data(count: 4))
+        try bytes.write(to: root.appendingPathComponent("damaged.mov"))
+
+        let isDamagedCopied = try await copiesPictures(soundRecipe(["damaged.mov"]))
+        XCTAssertFalse(isDamagedCopied)
+        let join = try soundRecipe(["whole.mov", "damaged.mov"], mode: "copy")
+        let mode = try await prepare(loadRecipe(join), root: root, scope: nil, graphics: .denied, allowVideoRemux: true).recipe.mode
+        XCTAssertNotEqual(mode, .copy)
+    }
+
+    func testLastPictureStaysWhileSoundGoesOn() async throws {
+        let (red, blue) = (red, blue)
+        try await encodedMovie("picture.mov", width: 320, height: 180, frames: 30) { frame, _ in frame < 15 ? red : blue }
+        try await encodedMovie("next.mov", width: 320, height: 180, frames: 30) { _, _ in red }
+        try tone("sound.wav", seconds: 1.5, amplitude: 0.2)
+        try tone("music.wav", seconds: 2, amplitude: 0.2)
+        try await mux(video: "picture.mov", audio: "sound.wav", to: "phone.mov")
+
+        let clips = #"[{"file":"phone.mov"},{"file":"next.mov"}]"#
+        let encoded = root.appendingPathComponent("encoded.json")
+        try Data(#"{"mode":"sdr","fps":30,"clips":\#(clips)}"#.utf8).write(to: encoded)
+        for (name, recipe) in [("encoded", encoded), ("copied", try soundRecipe(["phone.mov", "next.mov"]))] {
+            let isCopied = try await copiesPictures(recipe)
+            XCTAssertEqual(isCopied, name == "copied")
+            let output = root.appendingPathComponent(name + ".mov")
+            let seconds = try await export(recipe, to: output)
+            XCTAssertEqual(seconds, 2.5, accuracy: 0.05, name)
+            let result = try self.recipe(#""clips":[{"file":"\#(name).mov"}]"#)
+            try await expect(colors(result, at: 1.4, [(0.5, 0.5)]), [blue], "\(name): the last picture stays")
+            try await expect(colors(result, at: 1.6, [(0.5, 0.5)]), [red], "\(name): the next clip starts on time")
+        }
     }
 }
