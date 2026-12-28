@@ -205,7 +205,7 @@ private func sameFormat(_ a: AudioStreamBasicDescription, _ b: AudioStreamBasicD
 }
 private func stretched(_ range: CMTimeRange, of track: AVAssetTrack, from source: AVURLAsset, speed: Double, cache: URL) async throws -> AVURLAsset {
     let info = try source.url.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-    let key = digest(["sound 2", source.url.path, String(info.fileSize ?? 0), String(info.contentModificationDate?.timeIntervalSince1970 ?? 0),
+    let key = digest(["sound 3", source.url.path, String(info.fileSize ?? 0), String(info.contentModificationDate?.timeIntervalSince1970 ?? 0),
                       String(track.trackID), String(range.start.seconds), String(range.duration.seconds), String(speed)])
     let file = cache.appendingPathComponent(key + ".caf")
     if !reuse(file) {
@@ -241,9 +241,10 @@ private func stretched(_ range: CMTimeRange, of track: AVAssetTrack, from source
 private func write(_ output: AVAssetReaderOutput, skipping lead: Int, frames: Int, to file: URL) throws {
     guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 2, interleaved: true)
     else { throw Failure("Cannot decode audio") }
+    // Not Apple Lossless: AVFoundation sometimes stops forever when it mixes several of those files with music.
     let target = try AVAudioFile(forWriting: file, settings: [
-        AVFormatIDKey: kAudioFormatAppleLossless, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 2,
-        AVEncoderBitDepthHintKey: 24], commonFormat: .pcmFormatFloat32, interleaved: true)
+        AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 2,
+        AVLinearPCMBitDepthKey: 24, AVLinearPCMIsFloatKey: false], commonFormat: .pcmFormatFloat32, interleaved: true)
     var skip = lead, left = frames
     func add(_ count: Int, fill: (UnsafeMutableRawBufferPointer) throws -> Void) throws {
         guard count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),

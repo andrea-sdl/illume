@@ -327,7 +327,13 @@ struct MixInput {
 /// `silent` still checks the settings, but measures no sound and returns no mix.
 func makeAudioMix(_ asset: AVMutableComposition, main: [AVCompositionTrack], voices: [AVCompositionTrack] = [],
                   settings: AudioSettings?, overlays: [MixInput], duration: Double, silent: Bool = false) throws -> AVAudioMix? {
-    guard settings != nil || !overlays.isEmpty else { return nil }
+    guard settings != nil || !overlays.isEmpty else {
+        guard main.count > 1, !silent else { return nil }
+        // Without a mix, a video export writes every track by itself.
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = main.map { AVMutableAudioMixInputParameters(track: $0) }
+        return mix
+    }
     var inputs = overlays
     if let settings {
         try require(!main.isEmpty, "Missing main audio")

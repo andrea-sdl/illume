@@ -665,6 +665,8 @@ final class TimelineTests: XCTestCase {
         let tracks = timeline.asset.tracks(withMediaType: .audio)
         XCTAssertEqual(tracks.count, 3, "The file, the stretched sound and the mono file have different formats")
         XCTAssertEqual(timeline.mix?.inputParameters.count, 3)
+        let codecs = tracks.flatMap(\.formatDescriptions).map { CMFormatDescriptionGetMediaSubType($0 as! CMFormatDescription) }
+        XCTAssertEqual(Set(codecs), [kAudioFormatLinearPCM], "Compressed stretched sound can stop the reader forever")
 
         let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 2,
@@ -705,6 +707,22 @@ final class TimelineTests: XCTestCase {
         XCTAssertEqual(alone, 1, "An export that starts with mono sound stays mono")
         let withMusic = try await count(monoFirst + #","audioTracks":[{"file":"steady.wav"}]"#)
         XCTAssertEqual(withMusic, 3)
+    }
+
+    func testExportJoinsAudioFormatsIntoOneTrack() async throws {
+        try tone("high.wav", seconds: 2, amplitude: 0.25)
+        try steady("mono.wav", seconds: 2, channels: 1)
+        try await movie("picture.mov", width: 160, height: 90, frames: 60) { _, _ in [128, 128, 128] }
+        let clips = #"{"file":"picture.mov","end":1,"soundtrack":"high.wav"},{"file":"picture.mov","end":1,"soundtrack":"mono.wav"},{"file":"picture.mov","soundtrack":"high.wav","speed":2}"#
+        let output = root.appendingPathComponent("joined.mov")
+        _ = try await export(recipe(#""clips":[\#(clips)]"#), to: output)
+        let asset = AVURLAsset(url: output)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(tracks.count, 1, "Players play only one of several tracks")
+        let levels = try AudioLevels.read(asset, track: try XCTUnwrap(tracks.first)).db
+        for time in [0.5, 1.5, 2.5] {
+            XCTAssertGreaterThan(levels[Int(time / AudioLevels.step)], -20, "Sound at \(time)")
+        }
     }
 
     func testDuckingFollowsEveryAudioFormat() async throws {
