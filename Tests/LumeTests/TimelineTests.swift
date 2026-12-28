@@ -1,5 +1,10 @@
 import AVFoundation
 import AppKit
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Foundation
+import Metal
 import VideoToolbox
 import XCTest
 @testable import LumeKit
@@ -1106,5 +1111,306 @@ final class TimelineTests: XCTestCase {
         let file = root.appendingPathComponent("a.mov")
         _ = try await speakerRuns(clip, cache: cache) { try Data(contentsOf: file).write(to: file) }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), [])
+    }
+
+    /// Decodes video frames to 8-bit video-range luma and returns frame count, display size, transfer function, and per-frame mean luma.
+    private func inspectVideo(_ url: URL) async throws -> (frames: Int, size: CGSize, transfer: String?, luma: [Double]) {
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let track = try XCTUnwrap(tracks.first)
+        let (natural, transform) = try await track.load(.naturalSize, .preferredTransform)
+        let display = CGRect(origin: .zero, size: natural).applying(transform).standardized.size
+        let tf = try await transfer(track)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        ])
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        var means = [Double]()
+        while let sample = output.copyNextSampleBuffer() {
+            guard let pixels = CMSampleBufferGetImageBuffer(sample) else { continue }
+            CVPixelBufferLockBaseAddress(pixels, .readOnly)
+            let w = CVPixelBufferGetWidthOfPlane(pixels, 0)
+            let h = CVPixelBufferGetHeightOfPlane(pixels, 0)
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixels, 0)).assumingMemoryBound(to: UInt8.self)
+            var sum = 0
+            for row in 0..<h {
+                for col in 0..<w { sum += Int(base[row * stride + col]) }
+            }
+            CVPixelBufferUnlockBaseAddress(pixels, .readOnly)
+            means.append(Double(sum) / Double(w * h))
+        }
+        XCTAssertEqual(reader.status, .completed)
+        return (means.count, display, tf, means)
+    }
+
+    /// Writes a synthetic movie with optional transform and explicit max keyframe interval.
+    private func encodedMovie(_ name: String, width: Int, height: Int, frames: Int, rate: Int32 = 30,
+                              hlg: Bool = false, codec: AVVideoCodecType = .h264,
+                              transform: CGAffineTransform = .identity,
+                              maxKeyFrameInterval: Int? = nil,
+                              color: (Int, Bool) -> [UInt8]) async throws {
+        let writer = try AVAssetWriter(outputURL: root.appendingPathComponent(name), fileType: .mov)
+        var compression: [String: Any] = [:]
+        if codec == .hevc { compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String }
+        if let maxKeyFrameInterval { compression[AVVideoMaxKeyFrameIntervalKey] = maxKeyFrameInterval }
+        var settings: [String: Any] = [
+            AVVideoCodecKey: codec, AVVideoWidthKey: width, AVVideoHeightKey: height,
+            AVVideoColorPropertiesKey: [
+                AVVideoColorPrimariesKey: hlg ? AVVideoColorPrimaries_ITU_R_2020 : AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey: hlg ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: hlg ? AVVideoYCbCrMatrix_ITU_R_2020 : AVVideoYCbCrMatrix_ITU_R_709_2
+            ]
+        ]
+        if !compression.isEmpty { settings[AVVideoCompressionPropertiesKey] = compression }
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        input.transform = transform
+        let pixelFormat = hlg ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
+            kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height
+        ])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting(), "\(writer.error.map(String.init(describing:)) ?? "")")
+        writer.startSession(atSourceTime: .zero)
+        for frame in 0..<frames {
+            while !input.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 1_000_000) }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &buffer)
+            let pixels = try XCTUnwrap(buffer)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            let sides = [color(frame, false), color(frame, true)]
+            if hlg {
+                let yStride = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0) / 2
+                let yPlane = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixels, 0)).assumingMemoryBound(to: UInt16.self)
+                for row in 0..<height {
+                    for col in 0..<width {
+                        let rgb = sides[col < width / 2 ? 0 : 1]
+                        let y8 = UInt16(16 + (Int(rgb[0]) * 219) / 255)
+                        yPlane[row * yStride + col] = y8 << 8
+                    }
+                }
+                let uvHeight = CVPixelBufferGetHeightOfPlane(pixels, 1)
+                let uvStride = CVPixelBufferGetBytesPerRowOfPlane(pixels, 1) / 2
+                let uvPlane = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixels, 1)).assumingMemoryBound(to: UInt16.self)
+                for i in 0..<(uvHeight * uvStride) { uvPlane[i] = 0x8000 }
+            } else {
+                let bytes = try XCTUnwrap(CVPixelBufferGetBaseAddress(pixels)).assumingMemoryBound(to: UInt8.self)
+                for row in 0..<height {
+                    for col in 0..<width {
+                        let rgb = sides[col < width / 2 ? 0 : 1]
+                        let offset = row * CVPixelBufferGetBytesPerRow(pixels) + col * 4
+                        for ch in 0..<3 { bytes[offset + ch] = rgb[2 - ch] }
+                        bytes[offset + 3] = 255
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: Int64(frame), timescale: rate)))
+        }
+        input.markAsFinished()
+        writer.endSession(atSourceTime: CMTime(value: Int64(frames), timescale: rate))
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+    }
+
+    func testAudioOnlyRemuxPreservesSDRAndHLGVideoAndMatchesLoudness() async throws {
+        try await encodedMovie("sdr-raw.mov", width: 320, height: 180, frames: 60, codec: .h264) { frame, right in
+            [UInt8(min(255, frame * 3)), UInt8(right ? 180 : 60), UInt8(220 - min(220, frame * 3))]
+        }
+        try tone("voice.wav", seconds: 2, amplitude: 0.25, from: 0.5)
+        try tone("music.wav", seconds: 4, amplitude: 0.2)
+        try await mux(video: "sdr-raw.mov", audio: "voice.wav", to: "sdr.mov")
+
+        let duck = #"{"thresholdDB":-40,"floor":0.2,"attack":0.05,"hold":0.05,"release":0.1}"#
+        let sdrRecipeURL = root.appendingPathComponent("sdr-audio.json")
+        try Data(#"{"mode":"sdr","clips":[{"file":"sdr.mov"}],"audio":{"volume":0.85},"audioTracks":[{"file":"music.wav","end":2,"audio":{"volume":0.4,"fadeIn":0.2,"fadeOut":0.2,"ducking":\#(duck)}}]}"#.utf8)
+            .write(to: sdrRecipeURL)
+
+        let sdrSpec = try loadRecipe(sdrRecipeURL)
+        let sdrTimeline = try await prepare(sdrSpec, root: root, scope: nil, graphics: .denied, allowVideoRemux: true)
+        XCTAssertNotNil(sdrTimeline.remuxVideo, "Audio-only SDR H.264 edit should use compressed video remux")
+
+        let sdrSource = root.appendingPathComponent("sdr.mov")
+        let sdrSourceSamples = try await samples(sdrSource)
+        let sdrSourceInfo = try await inspectVideo(sdrSource)
+        let expectedSDRLoudness = try await measureLoudness(sdrRecipeURL)
+
+        for ext in ["mov", "mp4"] {
+            let output = root.appendingPathComponent("sdr-out.\(ext)")
+            let seconds = try await export(sdrRecipeURL, to: output)
+            XCTAssertEqual(seconds, 2.0, accuracy: 0.1)
+            let outSamples = try await samples(output)
+            XCTAssertEqual(outSamples.codec, sdrSourceSamples.codec, ext)
+            XCTAssertEqual(outSamples.pictures, sdrSourceSamples.pictures, "Compressed H.264 packets must pass through unchanged (\(ext))")
+            let outInfo = try await inspectVideo(output)
+            XCTAssertEqual(outInfo.size, sdrSourceInfo.size, ext)
+            XCTAssertEqual(outInfo.frames, sdrSourceInfo.frames, ext)
+            XCTAssertEqual(outInfo.transfer, sdrSourceInfo.transfer, ext)
+            let maxLumaDiff = zip(outInfo.luma, sdrSourceInfo.luma).map { abs($0 - $1) }.max() ?? .infinity
+            XCTAssertLessThan(maxLumaDiff, 2.0, "SDR mean luma parity (\(ext))")
+            let outLoudness = try await measureLoudness(output)
+            XCTAssertEqual(try XCTUnwrap(outLoudness.integratedLUFS), try XCTUnwrap(expectedSDRLoudness.integratedLUFS),
+                           accuracy: 0.2, "SDR loudness (\(ext))")
+            XCTAssertEqual(try XCTUnwrap(outLoudness.truePeakDB), try XCTUnwrap(expectedSDRLoudness.truePeakDB),
+                           accuracy: 0.5, "SDR true peak (\(ext))")
+        }
+
+        // HLG 10-bit HEVC with music bed
+        try await encodedMovie("hlg.mov", width: 320, height: 180, frames: 60, hlg: true, codec: .hevc) { frame, right in
+            [UInt8(40 + frame * 2), UInt8(right ? 190 : 70), UInt8(200 - frame * 2)]
+        }
+        let hlgRecipeURL = root.appendingPathComponent("hlg-audio.json")
+        try Data(#"{"mode":"hlg","clips":[{"file":"hlg.mov"}],"audioTracks":[{"file":"music.wav","end":2,"audio":{"volume":0.5,"fadeIn":0.2}}]}"#.utf8)
+            .write(to: hlgRecipeURL)
+        let hlgSpec = try loadRecipe(hlgRecipeURL)
+        let hlgTimeline = try await prepare(hlgSpec, root: root, scope: nil, graphics: .denied, allowVideoRemux: true)
+        XCTAssertNotNil(hlgTimeline.remuxVideo, "Audio-only HLG HEVC edit should use compressed video remux")
+
+        let hlgSource = root.appendingPathComponent("hlg.mov")
+        let hlgOut = root.appendingPathComponent("hlg-out.mov")
+        _ = try await export(hlgRecipeURL, to: hlgOut)
+        let hlgSourceSamples = try await samples(hlgSource)
+        let hlgOutSamples = try await samples(hlgOut)
+        XCTAssertEqual(hlgOutSamples.codec, kCMVideoCodecType_HEVC)
+        XCTAssertEqual(hlgOutSamples.pictures, hlgSourceSamples.pictures, "Compressed HLG HEVC packets must pass through unchanged")
+        let hlgSourceInfo = try await inspectVideo(hlgSource)
+        let hlgOutInfo = try await inspectVideo(hlgOut)
+        XCTAssertEqual(hlgOutInfo.size, hlgSourceInfo.size)
+        XCTAssertEqual(hlgOutInfo.frames, hlgSourceInfo.frames)
+        XCTAssertEqual(hlgOutInfo.transfer, AVVideoTransferFunction_ITU_R_2100_HLG)
+        let maxHLGLumaDiff = zip(hlgOutInfo.luma, hlgSourceInfo.luma).map { abs($0 - $1) }.max() ?? .infinity
+        XCTAssertLessThan(maxHLGLumaDiff, 2.0, "HLG mean luma parity")
+        let expectedHLGLoudness = try await measureLoudness(hlgRecipeURL)
+        let outHLGLoudness = try await measureLoudness(hlgOut)
+        XCTAssertEqual(try XCTUnwrap(outHLGLoudness.integratedLUFS), try XCTUnwrap(expectedHLGLoudness.integratedLUFS), accuracy: 0.2)
+        XCTAssertEqual(try XCTUnwrap(outHLGLoudness.truePeakDB), try XCTUnwrap(expectedHLGLoudness.truePeakDB), accuracy: 0.5)
+
+        // Rotated video preserves preferredTransform and display dimensions
+        let rotate90 = CGAffineTransform(rotationAngle: .pi / 2)
+        try await encodedMovie("rot.mov", width: 320, height: 180, frames: 30, codec: .h264, transform: rotate90) { _, right in
+            right ? [0, 0, 255] : [255, 0, 0]
+        }
+        let rotRecipeURL = root.appendingPathComponent("rot-audio.json")
+        try Data(#"{"mode":"sdr","clips":[{"file":"rot.mov"}],"audioTracks":[{"file":"music.wav","end":1,"audio":{"volume":0.3}}]}"#.utf8)
+            .write(to: rotRecipeURL)
+        let rotOut = root.appendingPathComponent("rot-out.mp4")
+        _ = try await export(rotRecipeURL, to: rotOut)
+        let rotSourceSamples = try await samples(root.appendingPathComponent("rot.mov"))
+        let rotOutSamples = try await samples(rotOut)
+        XCTAssertEqual(rotOutSamples.pictures, rotSourceSamples.pictures)
+        let rotInfo = try await inspectVideo(rotOut)
+        XCTAssertEqual(rotInfo.size, CGSize(width: 180, height: 320))
+
+        // Multi-clip whole-file join with audio edit remuxes both clips cleanly
+        let joinRecipeURL = root.appendingPathComponent("join-audio.json")
+        try Data(#"{"mode":"sdr","clips":[{"file":"sdr.mov"},{"file":"sdr.mov"}],"audioTracks":[{"file":"music.wav","end":4,"audio":{"volume":0.3}}]}"#.utf8)
+            .write(to: joinRecipeURL)
+        let joinOut = root.appendingPathComponent("join-out.mov")
+        _ = try await export(joinRecipeURL, to: joinOut)
+        let joinOutSamples = try await samples(joinOut)
+        XCTAssertEqual(joinOutSamples.pictures, sdrSourceSamples.pictures + sdrSourceSamples.pictures)
+        let expectedJoinLoudness = try await measureLoudness(joinRecipeURL)
+        let actualJoinLoudness = try await measureLoudness(joinOut)
+        XCTAssertEqual(try XCTUnwrap(actualJoinLoudness.integratedLUFS), try XCTUnwrap(expectedJoinLoudness.integratedLUFS), accuracy: 0.2)
+    }
+
+    func testMidGOPTrimmedClipsFallBackToReencode() async throws {
+        let (red, green, blue) = (red, green, blue)
+        // Keyframe interval 60 frames (2s) so cutting at 0.5s (frame 15) is guaranteed mid-GOP.
+        try await encodedMovie("gop.mov", width: 320, height: 180, frames: 90, codec: .h264, maxKeyFrameInterval: 60) { frame, _ in
+            frame < 15 ? red : (frame < 45 ? green : blue)
+        }
+        try tone("music.wav", seconds: 3, amplitude: 0.2)
+
+        let trimRecipeURL = root.appendingPathComponent("trim-midgop.json")
+        try Data(#"{"mode":"sdr","clips":[{"file":"gop.mov","start":0.5,"end":2.0}],"audioTracks":[{"file":"music.wav","end":1.5,"audio":{"volume":0.4}}]}"#.utf8)
+            .write(to: trimRecipeURL)
+        let trimSpec = try loadRecipe(trimRecipeURL)
+        let trimTimeline = try await prepare(trimSpec, root: root, scope: nil, graphics: .denied, allowVideoRemux: true)
+        XCTAssertNil(trimTimeline.remuxVideo, "Mid-GOP trimmed clip must not use compressed video remux")
+
+        let output = root.appendingPathComponent("trim-out.mov")
+        let seconds = try await export(trimRecipeURL, to: output)
+        XCTAssertEqual(seconds, 1.5, accuracy: 0.1)
+
+        // Verify the first frame is cleanly decoded green (not red or corrupt) and later frame is blue.
+        let verifyRecipe = root.appendingPathComponent("verify-trim.json")
+        try Data(#"{"mode":"sdr","clips":[{"file":"trim-out.mov"}]}"#.utf8).write(to: verifyRecipe)
+        expect(try await colors(verifyRecipe, at: 0.05, [(0.5, 0.5)]), [green], "First frame after mid-GOP cut")
+        expect(try await colors(verifyRecipe, at: 1.2, [(0.5, 0.5)]), [blue], "Later frame after mid-GOP cut")
+
+        let expectedLoudness = try await measureLoudness(trimRecipeURL)
+        let actualLoudness = try await measureLoudness(output)
+        XCTAssertEqual(try XCTUnwrap(actualLoudness.integratedLUFS), try XCTUnwrap(expectedLoudness.integratedLUFS), accuracy: 0.2)
+
+        // A file that already contains a passthrough edit list (non-plain timing) must also fall back.
+        let source = AVURLAsset(url: root.appendingPathComponent("gop.mov"))
+        let trimmer = try XCTUnwrap(AVAssetExportSession(asset: source, presetName: AVAssetExportPresetPassthrough))
+        trimmer.timeRange = CMTimeRange(start: CMTime(value: 1, timescale: 2), duration: CMTime(value: 2, timescale: 1))
+        trimmer.outputURL = root.appendingPathComponent("pretrimmed.mov")
+        trimmer.outputFileType = .mov
+        await trimmer.export()
+        XCTAssertEqual(trimmer.status, .completed)
+
+        let pretrimRecipeURL = root.appendingPathComponent("pretrimmed-audio.json")
+        try Data(#"{"mode":"sdr","clips":[{"file":"pretrimmed.mov"}],"audioTracks":[{"file":"music.wav","end":2,"audio":{"volume":0.4}}]}"#.utf8)
+            .write(to: pretrimRecipeURL)
+        let pretrimSpec = try loadRecipe(pretrimRecipeURL)
+        let pretrimTimeline = try await prepare(pretrimSpec, root: root, scope: nil, graphics: .denied, allowVideoRemux: true)
+        XCTAssertNil(pretrimTimeline.remuxVideo, "Pre-trimmed file with edit list must fall back to re-encoding")
+    }
+
+    func testVisualEditsBypassVideoRemux() async throws {
+        let (red, blue) = (red, blue)
+        try await encodedMovie("sdr.mov", width: 320, height: 180, frames: 30, codec: .h264) { _, right in right ? blue : red }
+        try await encodedMovie("hlg.mov", width: 320, height: 180, frames: 30, hlg: true, codec: .hevc) { _, right in right ? blue : red }
+        try tone("music.wav", seconds: 2, amplitude: 0.2)
+        try Data(#"{"title":{"kind":"text","y":0.4,"height":0.2}}"#.utf8).write(to: root.appendingPathComponent("styles.json"))
+        // Minimal 2x2x2 identity .cube LUT
+        let cube = """
+        LUT_3D_SIZE 2
+        0 0 0
+        1 0 0
+        0 1 0
+        1 1 0
+        0 0 1
+        1 0 1
+        0 1 1
+        1 1 1
+        """
+        try Data(cube.utf8).write(to: root.appendingPathComponent("id.cube"))
+
+        let music = #""audioTracks":[{"file":"music.wav","end":1,"audio":{"volume":0.3}}]"#
+        let cases: [(name: String, json: String)] = [
+            ("overlay", #"{"mode":"sdr","styles":"styles.json","clips":[{"file":"sdr.mov"}],"layers":[{"style":"title","text":"Hi"}],\#(music)}"#),
+            ("lut", #"{"mode":"sdr","lut":"id.cube","clips":[{"file":"sdr.mov"}],\#(music)}"#),
+            ("speed", #"{"mode":"sdr","clips":[{"file":"sdr.mov","speed":1.5}],"audioTracks":[{"file":"music.wav","end":0.5,"audio":{"volume":0.3}}]}"#),
+            ("hold", #"{"mode":"sdr","clips":[{"file":"sdr.mov","hold":0.5}],\#(music)}"#),
+            ("zoom", #"{"mode":"sdr","clips":[{"file":"sdr.mov","zooms":[{"time":0.2,"left":0.2,"top":0.2,"width":0.5,"height":0.5,"move":0.2}]}],\#(music)}"#),
+            ("layout", #"{"mode":"sdr","layout":"landscape","clips":[{"file":"sdr.mov"}],\#(music)}"#),
+            ("fps", #"{"mode":"sdr","fps":24,"clips":[{"file":"sdr.mov"}],\#(music)}"#),
+            ("fit", #"{"mode":"sdr","layout":"landscape","clips":[{"file":"sdr.mov","fit":"contain"}],\#(music)}"#),
+            ("tone-map", #"{"mode":"sdr","clips":[{"file":"hlg.mov"}],\#(music)}"#),
+            ("no-audio-edit", #"{"mode":"sdr","clips":[{"file":"sdr.mov"}]}"#)
+        ]
+
+        for (name, json) in cases {
+            let url = root.appendingPathComponent("\(name).json")
+            try Data(json.utf8).write(to: url)
+            let spec = try loadRecipe(url)
+            try spec.check()
+            let timeline = try await prepare(spec, root: root, scope: nil, graphics: .denied, allowVideoRemux: true)
+            XCTAssertNil(timeline.remuxVideo, "\(name) must take the normal render path")
+            XCTAssertNotNil(timeline.composition, "\(name) must build an AVVideoComposition")
+        }
+
+        // Export HDR -> SDR tone-map with audioTracks and verify it actually tone-maps to SDR (non-HDR transfer).
+        let toneMapOut = root.appendingPathComponent("tonemap-out.mov")
+        _ = try await export(root.appendingPathComponent("tone-map.json"), to: toneMapOut)
+        let toneMapInfo = try await inspectVideo(toneMapOut)
+        XCTAssertFalse(isHDR(toneMapInfo.transfer), "HDR -> SDR tone-map must produce SDR transfer")
     }
 }
