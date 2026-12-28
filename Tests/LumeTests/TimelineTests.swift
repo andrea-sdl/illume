@@ -384,6 +384,57 @@ final class TimelineTests: XCTestCase {
         XCTAssertLessThan(Double(clock() - start) / Double(CLOCKS_PER_SEC), 5)
     }
 
+    func testLateVoicesStayCompactAndMatchActiveRanges() async throws {
+        try tone("voice.wav", seconds: 1, amplitude: 0.25, from: 0.1)
+        let asset = AVMutableComposition()
+        let starts = [0.0, 0.013, 7.1234, 3600.0]
+        let tracks = try starts.map {
+            try JSONDecoder().decode(AudioTrack.self, from: Data(#"{"file":"voice.wav","start":\#($0),"voice":true}"#.utf8))
+        }
+        let voices = try await addAudioTracks(tracks, to: asset, library: MediaLibrary(root: root), duration: 3602).voices
+        for (start, voice) in zip(starts, voices) {
+            let expected = try AudioLevels.read(asset, track: voice)
+            let found = try AudioLevels.read(asset, voice: voice)
+            XCTAssertEqual(found.offset, Int(floor(start) / AudioLevels.step))
+            XCTAssertLessThan(found.levels.count, 150, "Late voice at \(start)s should store only its own windows")
+            for threshold in [-120.0, -40.0] {
+                let got = found.activeRanges(threshold: threshold, hold: 0.05)
+                let wanted = expected.activeRanges(threshold: threshold, hold: 0.05)
+                XCTAssertEqual(got.count, wanted.count, "start \(start) threshold \(threshold)")
+                for (a, b) in zip(got, wanted) {
+                    XCTAssertEqual(a.lowerBound, b.lowerBound, accuracy: 1e-9)
+                    XCTAssertEqual(a.upperBound, b.upperBound, accuracy: 1e-9)
+                }
+            }
+        }
+    }
+
+    func testHundredsOfLateVoicesStayCompactAndFast() async throws {
+        try tone("voice.wav", seconds: 1, amplitude: 0.25)
+        try tone("music.wav", seconds: 1, amplitude: 0.25)
+        let asset = AVMutableComposition()
+        let tracks = try (0..<200).map { i in
+            try JSONDecoder().decode(AudioTrack.self, from: Data(#"{"file":"voice.wav","start":\#(3000 + 2 * i),"voice":true}"#.utf8))
+        }
+        let voices = try await addAudioTracks(tracks, to: asset, library: MediaLibrary(root: root), duration: 3600).voices
+        var storedBuckets = 0
+        for voice in voices {
+            let levels = try AudioLevels.read(asset, voice: voice)
+            storedBuckets += levels.levels.count
+            XCTAssertGreaterThanOrEqual(levels.offset, 150_000)
+        }
+        // Without offset storage, 200 late voices would allocate ~32 million buckets (~256 MB).
+        XCTAssertLessThan(storedBuckets, 30_000)
+
+        let ducking = #"{"thresholdDB":-40,"floor":0.1,"attack":0.05,"hold":0.05,"release":0.05}"#
+        let voiceJSON = (0..<200).map { #"{"file":"voice.wav","start":\#(3000 + 2 * $0),"voice":true}"# }.joined(separator: ",")
+        let file = try recipe(#""clips":[{"duration":3600}],"audioTracks":[\#(voiceJSON),{"file":"music.wav","start":3500,"audio":{"ducking":\#(ducking)}}]"#)
+        let start = clock()
+        let report = try await check(file)
+        XCTAssertTrue(report.ok, report.json)
+        XCTAssertLessThan(Double(clock() - start) / Double(CLOCKS_PER_SEC), 5)
+    }
+
     func testSoundStaysInSyncAfterSpeedChanges() async throws {
         // One second of silence, then one second of sound.
         try tone("late.wav", seconds: 2, amplitude: 0.25, from: 1)

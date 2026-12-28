@@ -27,6 +27,26 @@ final class AudioTests: XCTestCase {
         XCTAssertEqual(duck.gain(at: 0.1, ranges: []), 1)
     }
 
+    func testOffsetLevelsMatchFullActiveRangesAndDB() {
+        let offset = 150
+        let tail = [-120.0, -80, -20, -80, -20, -120, -120, -10]
+        let compact = AudioLevels(db: tail, offset: offset)
+        let full = AudioLevels(db: [Double](repeating: AudioLevels.silenceDB, count: offset) + tail)
+        XCTAssertEqual(compact.levels.count, tail.count)
+        XCTAssertEqual(compact.db, full.db)
+        for threshold in [-120.0, -42.0, -15.0, 0.0] {
+            for hold in [0.0, 0.04, 0.1] {
+                let got = compact.activeRanges(threshold: threshold, hold: hold)
+                let expected = full.activeRanges(threshold: threshold, hold: hold)
+                XCTAssertEqual(got.count, expected.count, "threshold \(threshold) hold \(hold)")
+                for (a, b) in zip(got, expected) {
+                    XCTAssertEqual(a.lowerBound, b.lowerBound, accuracy: 1e-12)
+                    XCTAssertEqual(a.upperBound, b.upperBound, accuracy: 1e-12)
+                }
+            }
+        }
+    }
+
     private func mix(_ settings: AudioSettings, start: Double = 0, duration: Double) throws -> AVAudioMixInputParameters {
         let composition = AVMutableComposition()
         let track = try XCTUnwrap(composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid))
