@@ -1,4 +1,8 @@
 import AVFoundation
+import CoreAudio
+import CoreMedia
+import CoreVideo
+import Foundation
 import XCTest
 @testable import LumeKit
 
@@ -47,10 +51,44 @@ final class AudioTests: XCTestCase {
         }
     }
 
-    private func mix(_ settings: AudioSettings, start: Double = 0, duration: Double) throws -> AVAudioMixInputParameters {
+    private func mix(_ settings: AudioSettings, sidechain: [AudioLevels] = [], start: Double = 0, duration: Double) throws -> AVAudioMixInputParameters {
         let composition = AVMutableComposition()
         let track = try XCTUnwrap(composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid))
-        return try MixInput(track: track, settings: settings, start: start, duration: duration).parameters(sidechain: [])
+        return MixInput(track: track, settings: settings, start: start, duration: duration).parameters(sidechain: sidechain)
+    }
+
+    /// Reference volume at timeline time `time` using the direct analytical formulas.
+    private func expectedVolume(_ settings: AudioSettings, sidechain: [AudioLevels], start: Double, duration: Double, at time: Double) -> Double {
+        let local = max(0, min(duration, time - start))
+        let base = settings.gain(at: local, duration: duration)
+        guard let duck = settings.ducking else { return base }
+        let ranges = sidechain.flatMap { $0.activeRanges(threshold: duck.thresholdDB, hold: duck.hold) }.filter {
+            $0.upperBound + duck.release > start && $0.lowerBound - duck.attack < start + duration
+        }.sorted { $0.lowerBound < $1.lowerBound }
+        return base * duck.gain(at: time, ranges: ranges)
+    }
+
+    private func assertMixParity(_ settings: AudioSettings, sidechain: [AudioLevels] = [],
+                                 start: Double = 0, duration: Double, step: Double = 0.001,
+                                 accuracy: Double = 1e-4, file: StaticString = #filePath, line: UInt = #line) throws {
+        let params = try mix(settings, sidechain: sidechain, start: start, duration: duration)
+        let count = Int((duration / step).rounded(.down))
+        for i in 0..<count {
+            let local = Double(i) * step
+            let timeline = start + local
+            let actual = volume(params, at: timeline)
+            let expected = expectedVolume(settings, sidechain: sidechain, start: start, duration: duration, at: timeline)
+            XCTAssertEqual(actual, expected, accuracy: accuracy,
+                           "Mismatch at local=\(local) (timeline=\(timeline))", file: file, line: line)
+        }
+        if duration > 1e-5 {
+            let nearEnd = duration - 1e-5
+            let timeline = start + nearEnd
+            let actual = volume(params, at: timeline)
+            let expected = expectedVolume(settings, sidechain: sidechain, start: start, duration: duration, at: timeline)
+            XCTAssertEqual(actual, expected, accuracy: accuracy,
+                           "Mismatch near end local=\(nearEnd) (timeline=\(timeline))", file: file, line: line)
+        }
     }
 
     /// The volume that plays at a time, read back from the mix.
@@ -73,22 +111,244 @@ final class AudioTests: XCTestCase {
         ], ducking: nil)
         for settings in [fades, keys] {
             for start in [0, 1.5] {
-                let mix = try mix(settings, start: start, duration: 4)
-                for time in stride(from: 0.0025, to: 4, by: 0.005) {
-                    XCTAssertEqual(volume(mix, at: start + time), settings.gain(at: time, duration: 4), accuracy: 1e-4,
-                                   "\(time) seconds after \(start)")
-                }
+                try assertMixParity(settings, start: start, duration: 4, step: 0.001, accuracy: 1e-5)
             }
         }
+    }
+
+    func testKeyframesOnlyAndDensePauseKeyframesExactParity() throws {
+        // Dense planPauses-style keyframes: rapid duck-and-restore ramps plus flat holds.
+        var keys = [VolumeKey(time: 0, volume: 0.9)]
+        for i in 0..<25 {
+            let base = Double(i) * 0.2 + 0.05
+            keys.append(.init(time: base, volume: 0.9))
+            keys.append(.init(time: base + 0.02, volume: 0.05))
+            keys.append(.init(time: base + 0.10, volume: 0.05))
+            keys.append(.init(time: base + 0.13, volume: 0.9))
+        }
+        keys.append(.init(time: 5.5, volume: 0.3))
+        let settings = AudioSettings(volume: 0.5, fadeIn: nil, fadeOut: nil, keyframes: keys, ducking: nil)
+        try settings.check(duration: 5.5)
+        try assertMixParity(settings, start: 0.35, duration: 5.5, step: 0.001, accuracy: 1e-5)
+    }
+
+    func testDuckingCrossoverAndMultipleSidechainsExactParity() throws {
+        // Two sidechain tracks with overlapping, nested, touching, and closely spaced active regions
+        // so release and attack ramps collide and form V-shaped peaks at t_cross.
+        var db1 = [Double](repeating: -80, count: 250) // 5.0s at 20ms step
+        var db2 = [Double](repeating: -80, count: 250)
+        // Overlapping & touching across two tracks around [0.4..0.7]
+        for i in 20..<30 { db1[i] = -18 }
+        for i in 25..<35 { db2[i] = -22 }
+        // Closely spaced bursts so release (0.35s) overlaps next attack (0.15s) -> exact V-peak at t_cross
+        for i in 45..<50 { db1[i] = -15 }   // 0.90..<1.00 (+hold 0.04 -> 1.04)
+        for i in 62..<68 { db2[i] = -20 }   // 1.24..<1.36 (+hold 0.04 -> 1.40): gap 0.20 < 0.35+0.15
+        for i in 75..<78 { db1[i] = -12 }   // 1.50..<1.56 (+hold 0.04 -> 1.60): gap 0.10 < 0.50
+        // Well-separated burst
+        for i in 140..<160 { db1[i] = -16 } // 2.80..<3.20
+        // Bursts outside [start, start + duration]
+        for i in 0..<4 { db1[i] = -10 }     // 0.00..<0.08
+        for i in 230..<245 { db2[i] = -10 } // 4.60..<4.90
+
+        let sidechain = [AudioLevels(db: db1), AudioLevels(db: db2)]
+        let duck = Ducking(thresholdDB: -40, floor: 0.15, attack: 0.15, hold: 0.04, release: 0.35)
+        let settings = AudioSettings(volume: 0.85, fadeIn: nil, fadeOut: nil, keyframes: nil, ducking: duck)
+        try settings.check(duration: 3.0)
+
+        // Clip starts at 0.5s and lasts 3.0s (covers [0.5, 3.5], slicing out outer ranges and starting mid-range).
+        try assertMixParity(settings, sidechain: sidechain, start: 0.5, duration: 3.0, step: 0.001, accuracy: 1e-5)
+
+        // Verify the exact V-peak crossover between 1.04 and 1.24:
+        // t_cross = (1.04 * 0.15 + 1.24 * 0.35) / 0.50 = 1.18
+        let params = try mix(settings, sidechain: sidechain, start: 0.5, duration: 3.0)
+        let expectedPeak = expectedVolume(settings, sidechain: sidechain, start: 0.5, duration: 3.0, at: 1.18)
+        XCTAssertEqual(volume(params, at: 1.18), expectedPeak, accuracy: 1e-5)
+    }
+
+    func testOverlappingFadesKeyframesAndDuckingParity() throws {
+        // Two-way quadratic overlaps (fadeIn + ducking, keyframes + ducking) stay strictly within 1e-4.
+        var db = [Double](repeating: -80, count: 250)
+        for i in 10..<25 { db[i] = -15 }   // 0.20..<0.50 (overlaps fadeIn)
+        for i in 35..<50 { db[i] = -15 }   // 0.70..<1.00 (overlaps fadeIn + crossover)
+        for i in 90..<120 { db[i] = -18 }  // 1.80..<2.40 (overlaps keyframes)
+        for i in 160..<185 { db[i] = -14 } // 3.20..<3.70 (overlaps fadeOut)
+        let sidechain = [AudioLevels(db: db)]
+        let duck = Ducking(thresholdDB: -36, floor: 0.2, attack: 0.2, hold: 0.02, release: 0.35)
+        let twoWay = AudioSettings(
+            volume: 0.9,
+            fadeIn: 1.2,
+            fadeOut: 1.2,
+            keyframes: [
+                .init(time: 1.5, volume: 0.9),
+                .init(time: 2.5, volume: 0.4),
+                .init(time: 2.8, volume: 0.9)
+            ],
+            ducking: duck
+        )
+        try twoWay.check(duration: 4.0)
+        try assertMixParity(twoWay, sidechain: sidechain, start: 0.0, duration: 4.0, step: 0.001, accuracy: 1e-4)
+
+        // All 3 factors (fades + keyframes + ducking) ramping simultaneously (cubic product regions).
+        let threeWay = AudioSettings(
+            volume: 0.3,
+            fadeIn: 1.5,
+            fadeOut: 1.5,
+            keyframes: [
+                .init(time: 0.8, volume: 0.9),
+                .init(time: 1.6, volume: 0.4),
+                .init(time: 2.5, volume: 0.9),
+                .init(time: 3.5, volume: 0.3),
+                .init(time: 4.0, volume: 0.7)
+            ],
+            ducking: duck
+        )
+        try threeWay.check(duration: 4.0)
+        try assertMixParity(threeWay, sidechain: sidechain, start: 0.0, duration: 4.0, step: 0.001, accuracy: 2e-4)
+        try assertMixParity(threeWay, sidechain: sidechain, start: 0.25, duration: 4.0, step: 0.001, accuracy: 2e-4)
+    }
+
+    func testEdgeCasesZeroTinyFullFadeAndOutOfBoundsRanges() throws {
+        // Zero-duration clip
+        let zeroSettings = AudioSettings(volume: 0.6, fadeIn: 0, fadeOut: 0, keyframes: [.init(time: 0, volume: 0.4)], ducking: nil)
+        try zeroSettings.check(duration: 0)
+        let zeroParams = try mix(zeroSettings, start: 1.0, duration: 0)
+        XCTAssertEqual(volume(zeroParams, at: 1.0), 0.4, accuracy: 1e-5)
+
+        // Tiny clip (1 ms) with fadeIn + fadeOut == duration
+        let tinySettings = AudioSettings(volume: 0.9, fadeIn: 0.0005, fadeOut: 0.0005, keyframes: nil, ducking: nil)
+        try tinySettings.check(duration: 0.001)
+        try assertMixParity(tinySettings, start: 0.2, duration: 0.001, step: 0.0001, accuracy: 1e-5)
+
+        // fadeIn + fadeOut == duration with keyframes at t == 0 and t == duration + ducking
+        var db = [Double](repeating: -80, count: 300)
+        for i in 0..<5 { db[i] = -10 }     // Before start
+        for i in 80..<95 { db[i] = -15 }   // Inside clip [1.0, 3.0]
+        for i in 220..<240 { db[i] = -10 } // After start + duration
+        let duck = Ducking(thresholdDB: -40, floor: 0.25, attack: 0.2, hold: 0.02, release: 0.25)
+        let fullFade = AudioSettings(
+            volume: 0.5,
+            fadeIn: 1.0,
+            fadeOut: 1.0,
+            keyframes: [.init(time: 0, volume: 0.4), .init(time: 1.0, volume: 1.0), .init(time: 2.0, volume: 0.6)],
+            ducking: duck
+        )
+        try fullFade.check(duration: 2.0)
+        try assertMixParity(fullFade, sidechain: [AudioLevels(db: db)], start: 1.0, duration: 2.0, step: 0.001, accuracy: 2e-4)
+
+        // Ranges strictly outside [start, start + duration] -> constant base gain
+        let outsideOnly = AudioSettings(volume: 0.75, fadeIn: nil, fadeOut: nil, keyframes: nil, ducking: duck)
+        try assertMixParity(outsideOnly, sidechain: [AudioLevels(db: db)], start: 3.5, duration: 0.5, step: 0.01, accuracy: 1e-5)
+    }
+
+    func testMakeAudioMixSharesSidechainAcrossMultipleDuckedOverlays() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let wavURL = folder.appendingPathComponent("voice.wav")
+        // 2-second 48 kHz mono 16-bit PCM WAV with a loud burst during [0.5s, 1.0s]
+        let sampleRate = 48000
+        let totalSamples = sampleRate * 2
+        var pcm = [Int16](repeating: 0, count: totalSamples)
+        for i in (sampleRate / 2)..<sampleRate {
+            pcm[i] = Int16(16000.0 * sin(2.0 * .pi * 440.0 * Double(i) / Double(sampleRate)))
+        }
+        var wav = Data()
+        func appendLE<T: FixedWidthInteger>(_ v: T) {
+            var le = v.littleEndian
+            wav.append(Data(bytes: &le, count: MemoryLayout<T>.size))
+        }
+        let dataBytes = UInt32(totalSamples * 2)
+        wav.append(contentsOf: "RIFF".utf8); appendLE(UInt32(36) + dataBytes)
+        wav.append(contentsOf: "WAVEfmt ".utf8); appendLE(UInt32(16))
+        appendLE(UInt16(1)); appendLE(UInt16(1))
+        appendLE(UInt32(sampleRate)); appendLE(UInt32(sampleRate * 2))
+        appendLE(UInt16(2)); appendLE(UInt16(16))
+        wav.append(contentsOf: "data".utf8); appendLE(dataBytes)
+        pcm.withUnsafeBytes { wav.append(contentsOf: $0) }
+        try wav.write(to: wavURL)
+
+        let source = AVURLAsset(url: wavURL)
+        let loadedTracks = try await source.loadTracks(withMediaType: .audio)
+        let sourceTrack = try XCTUnwrap(loadedTracks.first)
+        let composition = AVMutableComposition()
+        let full = CMTimeRange(start: .zero, duration: CMTime(value: 2, timescale: 1))
+        let main = try XCTUnwrap(composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid))
+        let overlay1 = try XCTUnwrap(composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid))
+        let overlay2 = try XCTUnwrap(composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid))
+        try main.insertTimeRange(full, of: sourceTrack, at: .zero)
+        try overlay1.insertTimeRange(full, of: sourceTrack, at: .zero)
+        try overlay2.insertTimeRange(full, of: sourceTrack, at: .zero)
+
+        let duck1 = Ducking(thresholdDB: -36, floor: 0.2, attack: 0.1, hold: 0.04, release: 0.2)
+        let duck2 = Ducking(thresholdDB: -36, floor: 0.4, attack: 0.15, hold: 0.04, release: 0.25)
+        let inputs = [
+            MixInput(track: overlay1, settings: AudioSettings(volume: 0.8, fadeIn: nil, fadeOut: nil, keyframes: nil, ducking: duck1), start: 0, duration: 2),
+            MixInput(track: overlay2, settings: AudioSettings(volume: 0.6, fadeIn: nil, fadeOut: nil, keyframes: nil, ducking: duck2), start: 0.2, duration: 1.8)
+        ]
+        let audioMix = try XCTUnwrap(try makeAudioMix(composition, main: main, settings: nil, overlays: inputs, duration: 2))
+        XCTAssertEqual(audioMix.inputParameters.count, 2)
+        // During the burst at 0.75s, both overlays are ducked to volume * floor.
+        XCTAssertEqual(volume(audioMix.inputParameters[0], at: 0.75), 0.8 * 0.2, accuracy: 1e-4)
+        XCTAssertEqual(volume(audioMix.inputParameters[1], at: 0.75), 0.6 * 0.4, accuracy: 1e-4)
+        // At the end of each overlay's release ramp (1.04 + release), volume is restored to base volume.
+        XCTAssertEqual(volume(audioMix.inputParameters[0], at: 1.239), 0.8, accuracy: 5e-3)
+        XCTAssertEqual(volume(audioMix.inputParameters[1], at: 1.289), 0.6, accuracy: 5e-3)
     }
 
     func testLongVolumeChangesStayFast() throws {
         let keys = AudioSettings(volume: 0, fadeIn: nil, fadeOut: nil, keyframes: [.init(time: 200, volume: 1)], ducking: nil)
         let start = clock()
         let mix = try mix(keys, duration: 200)
-        // 20,000 ramps take a few hundredths of a second, or half a minute in playing order.
-        XCTAssertLessThan(Double(clock() - start) / Double(CLOCKS_PER_SEC), 5)
+        // Exact single ramp finishes immediately.
+        XCTAssertLessThan(Double(clock() - start) / Double(CLOCKS_PER_SEC), 1)
         XCTAssertEqual(volume(mix, at: 150), 0.75, accuracy: 1e-4)
+    }
+
+    func testOneHourDenseDuckingAndKeyframesBuildsInMilliseconds() throws {
+        let duration = 3600.0
+        // 3,000 speech ranges across 1 hour (one every 1.2s, active for 0.4s)
+        var db = [Double](repeating: -80, count: Int(duration / AudioLevels.step))
+        for i in 0..<3000 {
+            let startBin = i * 60 + 5
+            for bin in startBin..<(startBin + 20) where bin < db.count {
+                db[bin] = -18
+            }
+        }
+        let sidechain = [AudioLevels(db: db)]
+        let duck = Ducking(thresholdDB: -40, floor: 0.2, attack: 0.08, hold: 0.04, release: 0.25)
+
+        // 6,000 keyframes across 1 hour
+        var keyframes = [VolumeKey]()
+        keyframes.reserveCapacity(6000)
+        for i in 0..<6000 {
+            let time = Double(i + 1) * (duration / 6000.0)
+            let vol = (i % 2 == 0) ? 0.9 : 0.3
+            keyframes.append(.init(time: time, volume: vol))
+        }
+
+        let duckOnly = AudioSettings(volume: 0.8, fadeIn: 1.0, fadeOut: 1.0, keyframes: nil, ducking: duck)
+        let keysOnly = AudioSettings(volume: 0.8, fadeIn: 1.0, fadeOut: 1.0, keyframes: keyframes, ducking: nil)
+
+        let t0 = ContinuousClock.now
+        let duckMix = try mix(duckOnly, sidechain: sidechain, duration: duration)
+        let duckElapsed = ContinuousClock.now - t0
+
+        let t1 = ContinuousClock.now
+        let keysMix = try mix(keysOnly, duration: duration)
+        let keysElapsed = ContinuousClock.now - t1
+
+        XCTAssertLessThan(duckElapsed, .milliseconds(500), "1-hr 3,000-range ducking took \(duckElapsed)")
+        XCTAssertLessThan(keysElapsed, .milliseconds(500), "1-hr 6,000-keyframe mix took \(keysElapsed)")
+
+        // Spot-check accuracy across the 1-hour timeline.
+        for sampleTime in [0.05, 0.5, 1.1, 600.25, 1800.6, 3599.5] {
+            XCTAssertEqual(volume(duckMix, at: sampleTime),
+                           expectedVolume(duckOnly, sidechain: sidechain, start: 0, duration: duration, at: sampleTime),
+                           accuracy: 1e-4)
+            XCTAssertEqual(volume(keysMix, at: sampleTime),
+                           expectedVolume(keysOnly, sidechain: [], start: 0, duration: duration, at: sampleTime),
+                           accuracy: 1e-4)
+        }
     }
 
     func testInvalidAudioAutomation() {
@@ -209,5 +469,304 @@ final class AudioTests: XCTestCase {
         let source = #"{"mode":"copy","clips":[{"file":"v.mov"}],"audio":{"volume":0.5}}"#
         let recipe = try decoder.decode(Recipe.self, from: Data(source.utf8))
         XCTAssertThrowsError(try recipe.check())
+    }
+
+    // MARK: - LoudnessMeter vDSP Parity Tests
+
+    /// Local scalar reference matching the original BS.1770 meter formula, generalized to `channels`.
+    private struct ScalarLoudnessReference {
+        private struct Filter {
+            let b0, b1, b2, a1, a2: Double
+            var x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0
+
+            mutating func next(_ x: Double) -> Double {
+                let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+                (x2, x1, y2, y1) = (x1, x, y1, y)
+                return y
+            }
+        }
+        private static let shelf = Filter(b0: 1.53512485958697, b1: -2.69169618940638, b2: 1.19839281085285,
+                                          a1: -1.69065929318241, a2: 0.73248077421585)
+        private static let highPass = Filter(b0: 1, b1: -2, b2: 1, a1: -1.99004745483398, a2: 0.99007225036621)
+        private static let taps = 12
+        private static let stepFrames = 4800
+        private static let phases: [[Double]] = (0..<4).map { phase in
+            let weights = (0..<taps).map { tap -> Double in
+                let x = Double(tap - taps / 2 + 1) - Double(phase) / 4
+                if x == 0 { return 1 }
+                return sin(.pi * x) / (.pi * x) * (0.5 + 0.5 * cos(.pi * x / Double(taps / 2 + 1)))
+            }
+            let total = weights.reduce(0, +)
+            return weights.map { $0 / total }
+        }
+
+        let channels: Int
+        private var filters: [(Filter, Filter)]
+        private var recent: [[Double]]
+        private var position = 0
+        private var peak = 0.0
+        private var energy = 0.0
+        private var steps = [Double]()
+        private var frames = 0
+
+        init(channels: Int = 2) {
+            self.channels = channels
+            self.filters = Array(repeating: (Self.shelf, Self.highPass), count: channels)
+            self.recent = [[Double]](repeating: [Double](repeating: 0, count: 2 * Self.taps), count: channels)
+        }
+
+        mutating func add(_ samples: [Float]) {
+            for frame in 0..<(samples.count / channels) {
+                for channel in 0..<channels {
+                    let value = Double(samples[frame * channels + channel])
+                    let weighted = filters[channel].1.next(filters[channel].0.next(value))
+                    energy += weighted * weighted
+                    recent[channel][position] = value
+                    recent[channel][position + Self.taps] = value
+                    let oldest = (position + 1) % Self.taps
+                    for phase in 0..<4 {
+                        var sum = 0.0
+                        for tap in 0..<Self.taps { sum += Self.phases[phase][tap] * recent[channel][oldest + tap] }
+                        peak = max(peak, abs(sum))
+                    }
+                }
+                position = (position + 1) % Self.taps
+                frames += 1
+                if frames % Self.stepFrames == 0 {
+                    steps.append(energy)
+                    energy = 0
+                }
+            }
+        }
+
+        func rawMeasurements() -> (integratedLUFS: Double?, truePeakDB: Double?, seconds: Double) {
+            var blocks = [Double]()
+            if steps.count >= 4 {
+                blocks = (0...(steps.count - 4)).map { steps[$0..<($0 + 4)].reduce(0, +) / Double(4 * Self.stepFrames) }
+            }
+            func level(_ power: Double) -> Double { -0.691 + 10 * log10(max(1e-12, power)) }
+            func mean(_ values: [Double]) -> Double? { values.isEmpty ? nil : values.reduce(0, +) / Double(values.count) }
+            let audible = blocks.filter { level($0) > -70 }
+            let integrated = mean(audible).flatMap { average in mean(audible.filter { level($0) > level(average) - 10 }) }
+            return (integrated.map(level), peak > 0 ? 20 * log10(peak) : nil, Double(frames) / 48000)
+        }
+    }
+
+    private func assertParity(samples: [Float], channels: Int, chunkSizes: [Int],
+                              label: String, file: StaticString = #filePath, line: UInt = #line) {
+        var ref = ScalarLoudnessReference(channels: channels)
+        ref.add(samples)
+        let expected = ref.rawMeasurements()
+
+        var meter = LoudnessMeter(channels: channels)
+        let totalFrames = samples.count / channels
+        var cursor = 0
+        var chunkIdx = 0
+        while cursor < totalFrames {
+            let chunkFrames = min(chunkSizes[chunkIdx % chunkSizes.count], totalFrames - cursor)
+            let start = cursor * channels
+            let end = (cursor + chunkFrames) * channels
+            meter.add(Array(samples[start..<end]))
+            cursor += chunkFrames
+            chunkIdx += 1
+        }
+        let actual = meter.rawMeasurements()
+
+        XCTAssertEqual(actual.seconds, expected.seconds, accuracy: 1e-12, "\(label) seconds", file: file, line: line)
+        if let expLUFS = expected.integratedLUFS {
+            XCTAssertNotNil(actual.integratedLUFS, "\(label) integratedLUFS", file: file, line: line)
+            if let actLUFS = actual.integratedLUFS {
+                XCTAssertEqual(actLUFS, expLUFS, accuracy: 1e-9, "\(label) integratedLUFS", file: file, line: line)
+            }
+        } else {
+            XCTAssertNil(actual.integratedLUFS, "\(label) integratedLUFS nil", file: file, line: line)
+        }
+        if let expTP = expected.truePeakDB {
+            XCTAssertNotNil(actual.truePeakDB, "\(label) truePeakDB", file: file, line: line)
+            if let actTP = actual.truePeakDB {
+                XCTAssertEqual(actTP, expTP, accuracy: 1e-9, "\(label) truePeakDB", file: file, line: line)
+            }
+        } else {
+            XCTAssertNil(actual.truePeakDB, "\(label) truePeakDB nil", file: file, line: line)
+        }
+    }
+
+    func testLoudnessMeterParityAcrossSignalsAndChunkBoundaries() {
+        let rate = 48000.0
+        let frames = 48000 // 1.0 s (10 steps = 7 overlapping 400 ms blocks)
+        let oddChunks = [7, 13, 1, 1024, 5000, 4799, 4800, 4801, 19]
+
+        // 1. Steady 997 Hz stereo tone with asymmetric channels
+        var steady = [Float](repeating: 0, count: frames * 2)
+        for i in 0..<frames {
+            let t = Double(i) / rate
+            steady[i * 2] = Float(0.25 * sin(2 * .pi * 997 * t))
+            steady[i * 2 + 1] = Float(0.15 * cos(2 * .pi * 440 * t))
+        }
+        assertParity(samples: steady, channels: 2, chunkSizes: [frames], label: "steady-single")
+        assertParity(samples: steady, channels: 2, chunkSizes: oddChunks, label: "steady-odd-chunks")
+
+        // 2. Pure silence
+        let silence = [Float](repeating: 0, count: frames * 2)
+        assertParity(samples: silence, channels: 2, chunkSizes: [7, 13, 1024, 5000], label: "silence")
+
+        // 3. Impulses (early, mid, and within the final 6 samples of the stream)
+        var impulses = [Float](repeating: 0, count: frames * 2)
+        impulses[0] = 0.5
+        impulses[100 * 2 + 1] = -0.8
+        impulses[24000 * 2] = 0.9
+        impulses[(frames - 2) * 2 + 1] = 0.95
+        assertParity(samples: impulses, channels: 2, chunkSizes: [7, 13, 1024, 5000], label: "impulses")
+
+        // 4. Inter-sample true peaks (> 0 dBTP): fs/4 = 12 kHz square-like phase (+a, +a, -a, -a)
+        // Raw sample max is 0.95 (-0.45 dBFS), while 4x oversampled peak is > 1.0 (> +2 dBTP).
+        var interSample = [Float](repeating: 0, count: frames * 2)
+        // Early moderate peak so L1-norm skip is exercised on quiet section, followed by >0 dBTP burst.
+        interSample[50 * 2] = 0.4
+        for i in 12000..<14000 {
+            let sign: Float = ((i / 2) % 2 == 0) ? 1.0 : -1.0
+            interSample[i * 2] = 0.95 * sign
+            interSample[i * 2 + 1] = 0.2 * Float(sin(2 * .pi * 1000 * Double(i) / rate))
+        }
+        var tpMeter = LoudnessMeter(channels: 2)
+        tpMeter.add(interSample)
+        let tpRaw = tpMeter.rawMeasurements()
+        XCTAssertGreaterThan(tpRaw.truePeakDB ?? -100, 0.0, "Expected inter-sample true peak above 0 dBTP")
+        assertParity(samples: interSample, channels: 2, chunkSizes: oddChunks, label: "inter-sample-tp")
+
+        // 5. Empty and partial-frame inputs match no-op behavior
+        var emptyMeter = LoudnessMeter(channels: 2)
+        emptyMeter.add([])
+        emptyMeter.add([0.5])
+        XCTAssertNil(emptyMeter.result().integratedLUFS)
+        XCTAssertNil(emptyMeter.result().truePeakDB)
+        XCTAssertEqual(emptyMeter.result().seconds, 0)
+    }
+
+    func testLoudnessMeterParityAcrossChannelCountsAndPlanarBuffers() throws {
+        let rate = 48000.0
+        let frames = 28800 // 0.6 s (6 steps)
+        let chunkSizes = [7, 13, 1024, 5000]
+
+        for channels in [1, 2, 6] {
+            var samples = [Float](repeating: 0, count: frames * channels)
+            for i in 0..<frames {
+                let t = Double(i) / rate
+                for ch in 0..<channels {
+                    let freq = 200.0 + Double(ch) * 337.0
+                    let amp = 0.1 + 0.08 * Double(ch)
+                    // Mix in a brief fs/4 inter-sample burst on the last channel
+                    let burst: Double = (ch == channels - 1 && i >= 10000 && i < 10200)
+                        ? (((i / 2) % 2 == 0) ? 0.92 : -0.92) : 0.0
+                    samples[i * channels + ch] = Float(max(-0.99, min(0.99, amp * sin(2 * .pi * freq * t) + burst)))
+                }
+            }
+            assertParity(samples: samples, channels: channels, chunkSizes: chunkSizes, label: "ch-\(channels)")
+
+            // Also verify planar (non-interleaved) AudioBufferList ingestion against scalar reference.
+            var ref = ScalarLoudnessReference(channels: channels)
+            ref.add(samples)
+            let expected = ref.rawMeasurements()
+
+            var planarMeter = LoudnessMeter(channels: channels)
+            let abl = AudioBufferList.allocate(maximumBuffers: channels)
+            defer { free(abl.unsafeMutablePointer) }
+            var cursor = 0
+            var idx = 0
+            while cursor < frames {
+                let n = min(chunkSizes[idx % chunkSizes.count], frames - cursor)
+                var planar = [Float](repeating: 0, count: channels * n)
+                for ch in 0..<channels {
+                    for i in 0..<n { planar[ch * n + i] = samples[(cursor + i) * channels + ch] }
+                }
+                try planar.withUnsafeMutableBufferPointer { buf in
+                    let base = buf.baseAddress!
+                    for ch in 0..<channels {
+                        abl[ch] = AudioBuffer(
+                            mNumberChannels: 1,
+                            mDataByteSize: UInt32(n * MemoryLayout<Float>.stride),
+                            mData: UnsafeMutableRawPointer(base + ch * n)
+                        )
+                    }
+                    try planarMeter.add(abl, frames: n)
+                }
+                cursor += n
+                idx += 1
+            }
+            let actual = planarMeter.rawMeasurements()
+            XCTAssertEqual(try XCTUnwrap(actual.integratedLUFS), try XCTUnwrap(expected.integratedLUFS),
+                           accuracy: 1e-9, "planar ch-\(channels) LUFS")
+            XCTAssertEqual(try XCTUnwrap(actual.truePeakDB), try XCTUnwrap(expected.truePeakDB),
+                           accuracy: 1e-9, "planar ch-\(channels) dBTP")
+            XCTAssertEqual(actual.seconds, expected.seconds, accuracy: 1e-12, "planar ch-\(channels) seconds")
+
+            // Verify interleaved AudioBufferList ingestion too.
+            var interleavedMeter = LoudnessMeter(channels: channels)
+            let interleavedABL = AudioBufferList.allocate(maximumBuffers: 1)
+            defer { free(interleavedABL.unsafeMutablePointer) }
+            var interleavedCopy = samples
+            try interleavedCopy.withUnsafeMutableBufferPointer { buf in
+                interleavedABL[0] = AudioBuffer(
+                    mNumberChannels: UInt32(channels),
+                    mDataByteSize: UInt32(samples.count * MemoryLayout<Float>.stride),
+                    mData: UnsafeMutableRawPointer(buf.baseAddress!)
+                )
+                try interleavedMeter.add(interleavedABL, frames: frames)
+            }
+            let interActual = interleavedMeter.rawMeasurements()
+            XCTAssertEqual(try XCTUnwrap(interActual.integratedLUFS), try XCTUnwrap(expected.integratedLUFS),
+                           accuracy: 1e-9, "interleaved ABL ch-\(channels) LUFS")
+            XCTAssertEqual(try XCTUnwrap(interActual.truePeakDB), try XCTUnwrap(expected.truePeakDB),
+                           accuracy: 1e-9, "interleaved ABL ch-\(channels) dBTP")
+            XCTAssertEqual(interActual.seconds, expected.seconds, accuracy: 1e-12, "interleaved ABL ch-\(channels) seconds")
+        }
+    }
+
+    func testMeasureLoudnessSupportsMonoStereoAndSixChannelFiles() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        for channels in [1, 2, 6] {
+            let url = folder.appendingPathComponent("tone_\(channels)ch.wav")
+            try writeTestWAV(to: url, channels: channels, frames: 48000, amplitude: 0.1)
+            let loudness = try await measureLoudness(url)
+            XCTAssertEqual(loudness.seconds, 1.0, accuracy: 0.01, "ch-\(channels) duration")
+            XCTAssertNotNil(loudness.integratedLUFS, "ch-\(channels) LUFS")
+            XCTAssertNotNil(loudness.truePeakDB, "ch-\(channels) dBTP")
+        }
+    }
+
+    private func writeTestWAV(to url: URL, channels: Int, frames: Int, amplitude: Float) throws {
+        let format: AVAudioFormat
+        if channels > 2 {
+            let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_MPEG_5_1_A))
+            format = AVAudioFormat(standardFormatWithSampleRate: 48000, channelLayout: layout)
+        } else {
+            format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: AVAudioChannelCount(channels)))
+        }
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)))
+        buffer.frameLength = AVAudioFrameCount(frames)
+        let channelData = try XCTUnwrap(buffer.floatChannelData)
+        for ch in 0..<channels {
+            for i in 0..<frames {
+                channelData[ch][i] = amplitude * sin(Float(2 * Double.pi * 997 * Double(i) / 48000))
+            }
+        }
+        var settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 48000,
+            AVNumberOfChannelsKey: channels,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        if channels > 2, let layout = format.channelLayout {
+            var acl = layout.layout.pointee
+            settings[AVChannelLayoutKey] = Data(bytes: &acl, count: MemoryLayout<AudioChannelLayout>.size)
+        }
+        let file = try AVAudioFile(forWriting: url, settings: settings)
+        try file.write(from: buffer)
     }
 }
