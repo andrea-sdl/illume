@@ -5,10 +5,13 @@ import Foundation
 struct Fields {
     let names: [String]
     var nested = [String: Fields]()
+    /// Allowed but not used, so error messages never suggest them.
+    let notes: Set<String>
 
-    init<Key: CodingKey & CaseIterable>(_ keys: Key.Type, nested: [String: Fields] = [:]) {
+    init<Key: CodingKey & CaseIterable>(_ keys: Key.Type, nested: [String: Fields] = [:], notes: Set<String> = []) {
         names = keys.allCases.map(\.stringValue)
         self.nested = nested
+        self.notes = notes
     }
 
     func problems(in value: Any, at path: String = "") -> [String] {
@@ -16,7 +19,7 @@ struct Fields {
             return list.enumerated().flatMap { problems(in: $1, at: "\(path)[\($0)]") }
         }
         guard let object = value as? [String: Any] else { return [] }
-        return object.keys.sorted().flatMap { key -> [String] in
+        return object.keys.sorted().filter { !notes.contains($0) }.flatMap { key -> [String] in
             let place = path.isEmpty ? key : "\(path).\(key)"
             guard names.contains(key) else { return ["Unknown field \(place)." + suggestion(for: key)] }
             guard let fields = nested[key], let child = object[key] else { return [] }

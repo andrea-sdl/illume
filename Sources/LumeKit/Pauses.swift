@@ -34,7 +34,9 @@ extension AudioLevels {
     }
 }
 
-private struct PauseRecipe: Encodable {
+struct PauseRecipe: Encodable {
+    /// Rendering ignores these. The review player reads `pauses` to show the cuts.
+    static let notes: Set<String> = ["pauses", "thresholdDB", "minimumSeconds", "retainedSeconds"]
     struct Fades: Encodable { let keyframes: [VolumeKey] }
     let mode: String
     let fps: Int

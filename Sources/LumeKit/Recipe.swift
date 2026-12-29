@@ -183,7 +183,7 @@ struct Recipe: Checked {
     }
     static let fields = Fields(CodingKeys.self, nested: [
         "clips": Clip.fields, "audioTracks": AudioTrack.fields, "layers": Layer.fields,
-        "audio": AudioSettings.fields, "shots": Shot.fields])
+        "audio": AudioSettings.fields, "shots": Shot.fields], notes: PauseRecipe.notes)
 
     func check() throws {
         try require(!clips.isEmpty, #"Empty timeline. For a plain background, add a clip such as {"duration": 5}"#)

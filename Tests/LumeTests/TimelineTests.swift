@@ -747,6 +747,22 @@ final class TimelineTests: XCTestCase {
         }
     }
 
+    func testPauseRecipeCanBeCheckedAndExported() async throws {
+        try await movie("picture.mov", width: 160, height: 90, frames: 180) { _, _ in [128, 128, 128] }
+        try tone("voice.wav", seconds: 2, amplitude: 0.25)
+        let talk = root.appendingPathComponent("talk.mov")
+        let sounds = #"{"file":"voice.wav","end":2},{"file":"voice.wav","start":4,"end":6}"#
+        _ = try await export(recipe(#""clips":[{"file":"picture.mov"}],"audioTracks":[\#(sounds)]"#), to: talk)
+
+        let plan = root.appendingPathComponent("talk.pauses.json")
+        let count = try await planPauses(talk, to: plan)
+        XCTAssertEqual(count, 1)
+        let seconds = try await export(plan, to: root.appendingPathComponent("short.mov"))
+        XCTAssertEqual(seconds, 6 - 2 + 0.66, accuracy: 0.1)
+        let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: plan)) as? [String: Any])
+        XCTAssertEqual((saved["pauses"] as? [Any])?.count, 1, "The review player shows these")
+    }
+
     func testLoudnessOfAReferenceTone() async throws {
         // BS.1770 reads a full-scale 997 Hz tone in both channels as 0 LUFS.
         try tone("tone.wav", seconds: 3, amplitude: 0.1)
