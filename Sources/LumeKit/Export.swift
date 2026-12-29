@@ -67,12 +67,17 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil,
         try await writeMain10(asset, composition: composition, mix: mix, pq: rendered.mode == .pq, to: tmp)
         if rendered.mode == .sdr2020 { try Rec2020.finish(tmp) }
     } else {
-        try await encode(asset, preset: preset, to: tmp) { session in
-            session.videoComposition = composition
-            // In one pass the encoder tints a flat, dark background at the start. Two passes take
-            // about twice as long, so footage keeps one.
-            session.canPerformMultiplePassesOverSourceMediaData = timeline.segments.first?.isStill == true
-            session.audioMix = mix
+        var repeated = false
+        do { repeated = try await exportRepeating(timeline, root: root, to: tmp) } catch is Stalled {}
+        if !repeated {
+            try? fm.removeItem(at: tmp)
+            try await encode(asset, preset: preset, to: tmp) { session in
+                session.videoComposition = composition
+                // In one pass the encoder tints a flat, dark background at the start. Two passes take
+                // about twice as long, so footage keeps one.
+                session.canPerformMultiplePassesOverSourceMediaData = timeline.segments.first?.isStill == true
+                session.audioMix = mix
+            }
         }
     }
     let result = AVURLAsset(url:tmp)
@@ -100,7 +105,13 @@ public func export(_ path: URL, to output: URL, scope: MediaScope? = nil,
     return seconds
 }
 
-func encode(_ asset: AVAsset, preset: String, to file: URL, configure: (AVAssetExportSession) -> Void = { _ in }) async throws {
+/// An export session that made no progress for a long time.
+struct Stalled: Error {}
+
+/// AVFoundation can wait forever. With `givesUp`, a session that makes no progress for `patience` seconds
+/// throws `Stalled`. Without it, only a full disk counts, so a slow export is never stopped by mistake.
+func encode(_ asset: AVAsset, preset: String, to file: URL, givesUp: Bool = false, patience: Double = 60,
+            configure: (AVAssetExportSession) -> Void = { _ in }) async throws {
     guard let session = AVAssetExportSession(asset:asset,presetName:preset) else { throw Failure("Unsupported preset") }
     configure(session)
     let ext = file.pathExtension.lowercased()
@@ -108,13 +119,64 @@ func encode(_ asset: AVAsset, preset: String, to file: URL, configure: (AVAssetE
     session.outputFileType = [ "m4a": .m4a, "mp4": .mp4 ][ext] ?? .mov
     // Lets a browser start playing an MP4 before it has the whole file.
     session.shouldOptimizeForNetworkUse = ext == "mp4"
-    await withTaskCancellationHandler {
-        await session.export()
+    let running = RunningExport(session)
+    let watch = Task {
+        var progress: Float = -1, changed = ContinuousClock.now
+        while true {
+            try await Task.sleep(for: .seconds(1))
+            if session.progress != progress {
+                progress = session.progress
+                changed = .now
+            }
+            guard changed.duration(to: .now) >= .seconds(patience) else { continue }
+            if givesUp { return running.stop(Stalled()) }
+            if isFull(file) { return running.stop(Failure("Export stopped because the disk is full")) }
+        }
+    }
+    defer { watch.cancel() }
+    try await withTaskCancellationHandler {
+        try await running.finish()
     } onCancel: {
         session.cancelExport()
     }
     if let error = session.error { throw error }
     try require(session.status == .completed,"Export interrupted")
+}
+
+private func isFull(_ file: URL) -> Bool {
+    let folder = URL(fileURLWithPath: file.deletingLastPathComponent().path)
+    guard let free = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity else { return false }
+    return free < 16_000_000
+}
+
+/// Waits for a session, or leaves it behind.
+private final class RunningExport: @unchecked Sendable {
+    private let session: AVAssetExportSession
+    private let lock = NSLock()
+    private var waiting: CheckedContinuation<Void, Error>?
+
+    init(_ session: AVAssetExportSession) { self.session = session }
+
+    func finish() async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            lock.withLock { waiting = continuation }
+            session.exportAsynchronously { self.resume(.success(())) }
+        }
+    }
+
+    func stop(_ error: Error) {
+        // Cancelling also ends the session, so report the reason first.
+        resume(.failure(error))
+        session.cancelExport()
+    }
+
+    private func resume(_ result: Result<Void, Error>) {
+        let continuation = lock.withLock {
+            defer { waiting = nil }
+            return waiting
+        }
+        continuation?.resume(with: result)
+    }
 }
 
 /// Whether HEVC clips play the same everywhere when their samples are joined as they are.

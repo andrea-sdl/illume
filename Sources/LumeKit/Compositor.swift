@@ -1,6 +1,9 @@
 import AVFoundation
 import CoreImage
 
+/// Receives the main picture, the output, the request and the time on the finished timeline.
+typealias Draw = @Sendable (CVPixelBuffer, CVPixelBuffer, AVAsynchronousVideoCompositionRequest, CMTime) throws -> Void
+
 final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol {
     let timeRange: CMTimeRange
     let enablePostProcessing = false
@@ -11,13 +14,16 @@ final class FrameInstruction: NSObject, AVVideoCompositionInstructionProtocol {
     /// Where a clip's sound goes on after its last picture, as phones often record it.
     let gaps: [CMTimeRange]
     var requiredSourceTrackIDs: [NSValue]? { ([trackID] + overlays).map { NSNumber(value: $0) } }
-    let draw: @Sendable (CVPixelBuffer, CVPixelBuffer, AVAsynchronousVideoCompositionRequest) throws -> Void
+    /// Where this instruction's asset starts on the finished timeline.
+    let offset: CMTime
+    let draw: Draw
 
-    init(track: AVAssetTrack, duration: CMTime, overlays: [CMPersistentTrackID], gaps: [CMTimeRange], draw: @escaping @Sendable (CVPixelBuffer, CVPixelBuffer, AVAsynchronousVideoCompositionRequest) throws -> Void) {
+    init(track: AVAssetTrack, duration: CMTime, overlays: [CMPersistentTrackID], gaps: [CMTimeRange], offset: CMTime = .zero, draw: @escaping Draw) {
         timeRange = CMTimeRange(start: .zero, duration: duration)
         trackID = track.trackID
         self.gaps = gaps
         self.overlays = overlays
+        self.offset = offset
         self.draw = draw
     }
 
@@ -69,7 +75,7 @@ class Compositor: NSObject, AVVideoCompositing {
                 return
             }
             do {
-                try instruction.draw(source, output, request)
+                try instruction.draw(source, output, request, request.compositionTime + instruction.offset)
                 request.finish(withComposedVideoFrame: output)
             } catch {
                 request.finish(with: error)
