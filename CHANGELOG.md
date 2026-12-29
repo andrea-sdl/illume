@@ -1,5 +1,27 @@
 # Release history
 
+## 0.8.0
+
+- **Breaking:** An `sdr` recipe that only changes the sound of whole HEVC files now keeps the
+  picture in HEVC, also in `.mp4`. Set `fps` to get H.264.
+- See a movie's duration, display size and whether it has an audio track with `illume probe`.
+- `illume check` warns when a fade hides text on the first frame.
+- Join whole H.264 or HEVC files of the same format, or change only their sound, without
+  encoding the picture again.
+- Export long still parts, such as a cover picture under a podcast, by encoding a few seconds
+  and repeating them.
+- Preview frames, contact sheets, loudness checks, pause cuts and long ducked mixes are faster.
+- `followSpeakers` keeps its analysis until you change the cuts or a source movie.
+- The review window stays responsive with many notes, and redraws less while an agent waits.
+- The MCP server answers pings and cancels waiting calls while an export runs.
+- Sped-up clips under music no longer stop a loudness check or an export forever.
+- Clips whose sound lasts longer than their picture no longer fail to export. The last picture
+  stays on screen.
+- Recipes written by `illume pauses` can be checked, previewed and exported again.
+- Volume changes stay on time when clips have different audio formats. They ran about
+  0.3 seconds late.
+- A movie with missing pictures at the end now gives an error instead of waiting forever.
+
 ## 0.7.0
 
 - **Breaking:** Unknown fields in recipes and styles files are now errors that suggest the

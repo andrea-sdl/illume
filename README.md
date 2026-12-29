@@ -27,7 +27,7 @@ third-party dependencies. [Guida italiana](README.it.md)
 - **Steadier framing.** Follow two seated speakers, track a face and reduce
   camera shake.
 - **Smaller files.** Shrink a movie to 720p or 1080p HEVC while keeping HDR.
-- **Small install.** 1.4 MB to download, about 3.9 MB installed, with no
+- **Small install.** 1.7 MB to download, about 4.7 MB installed, with no
   third-party libraries.
 
 [Review a cut with your agent](#review-a-cut-with-your-agent) · [Connect an agent](#connect-an-agent) · [Recipe guide](docs/recipes.md) · [Review guide](docs/review.md)

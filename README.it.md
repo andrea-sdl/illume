@@ -36,6 +36,10 @@ illume guide skill > ~/.claude/skills/illume/SKILL.md
 ```
 
 ## Primo montaggio
+Prima di scegliere i tagli esegui `illume probe input.mov`. Stampa in JSON la durata
+in secondi, le dimensioni dopo la rotazione e se c'è una traccia audio, che può
+anche essere muta.
+
 Dalla cartella dei sorgenti esegui swift test e swift build -c release. Metti input.mov (SDR con audio, almeno 12 s) accanto ai JSON. Lancia:
 
     .build/release/illume sdr.json demo.mov
@@ -104,6 +108,10 @@ Salva gli stili in `stili-intro.json`:
 - Se il video si apre su uno sfondo o un'immagine, Illume codifica in due
   passaggi. Il primo fotogramma ha i colori giusti, ma l'esportazione richiede
   circa il doppio del tempo.
+- Se per almeno 20 secondi non si muove nulla, per esempio una copertina sotto un
+  podcast, Illume ne codifica pochi secondi e li ripete, quando così risparmia
+  almeno metà del montaggio.
+- Se l'audio di una clip dura più del video, l'ultima immagine resta sullo schermo.
 
 ## Controlli prima di esportare
 
@@ -114,7 +122,8 @@ illume loudness intro.json
 ```
 
 - `check` trova errori nella ricetta e testi che si sovrappongono, si riducono
-  troppo, escono dal fotogramma o restano visibili per poco tempo.
+  troppo, escono dal fotogramma o restano visibili per poco tempo. Avvisa anche
+  quando una dissolvenza nasconde un testo sul primo fotogramma.
 - `sheet` crea una sola immagine con i due lati di ogni taglio, ogni clip, ogni
   livello e la fine di ogni zoom.
 - `loudness` misura volume (LUFS) e picco reale di una ricetta o di un filmato.
